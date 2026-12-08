@@ -1,0 +1,59 @@
+db_path: server_data/workflow.sqlite3
+runner:
+  base_url: http://127.0.0.1:8081
+  token: ''  # 通过 RUNNER_TOKEN 注入，与 Runner 使用同一令牌。
+  timeout_seconds: 3600
+llm:
+  vlm_enabled: false
+  base_url: http://127.0.0.1:8010/v1  # 启用时替换为 OpenAI 兼容服务地址。
+  api_key: ''  # 通过 VLM_API_KEY 注入。
+  vlm_model: ''
+  text_model: ''  # 留空时复用 vlm_model；两者均为空则副驾驶按确定性规则运行。
+  reasoning_effort: ''  # 思考强度：''（默认不传参）、none、minimal、low、medium、high
+  copilot_enabled: true  # 设为 false 可关闭副驾驶接口。
+  max_vlm_concurrency: 2
+  timeout_seconds: 45
+webhook:
+  provider: wecom  # wecom、dingtalk 或 feishu
+  url: ''  # 可通过 TRIAGE_WEBHOOK_URL 注入。
+  public_url: ''  # 可选的 Web 服务地址，用于生成审核链接。
+# 回导需要本地工作区；启用时用下方示例替换空映射，并与 Runner 配置保持一致。
+qa_workspaces: {}
+# qa_workspaces:
+#   demo-zh:
+#     art_root: 'C:/ExampleWorkspace/art/zh'
+#     branch_root: 'C:/ExampleWorkspace/branches/zh'
+#     unity_path: Game
+#     module_paths:
+#       UISprite: Game/Assets/UI/Sprites
+#       UITexture: Game/Assets/UI/Textures
+#       Texture: Game/Assets/Effects/Textures
+#     status_paths: []  # 启用文本 Unity 应用时列出其分支输入／输出目录，含嵌套工作副本。
+projects:
+  - id: demo-zh
+    name: 示例项目（繁体中文）
+    target_lang: zh-TW
+    trunk_local_root: 'C:/ExampleWorkspace/trunk'
+    branch_local_root: 'C:/ExampleWorkspace/branches/zh'
+    art_export_root: 'C:/ExampleWorkspace/art/zh'
+    export_modules_json: &demo_modules
+      - name: UISprite
+        relative_path: Game/Assets/UI/Sprites
+        auto_create_atlas: true
+        auto_packing: true
+        packing_type: UIAtlas
+      - name: UITexture
+        relative_path: Game/Assets/UI/Textures
+        auto_packing: true
+        packing_type: UITexture
+      - name: Texture
+        relative_path: Game/Assets/Effects/Textures
+        ignore_folders: [SampleEffects]
+        reverse_ignore: true
+  - id: demo-en
+    name: 示例项目（英文）
+    target_lang: en
+    trunk_local_root: 'C:/ExampleWorkspace/trunk'
+    branch_local_root: 'C:/ExampleWorkspace/branches/en'
+    art_export_root: 'C:/ExampleWorkspace/art/en'
+    export_modules_json: *demo_modules

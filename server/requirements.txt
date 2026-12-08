@@ -1,0 +1,11 @@
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+sqlalchemy>=2,<3
+httpx>=0.28,<1
+openai>=1.66,<3
+pydantic>=2.9,<3
+PyYAML>=6,<7
+Pillow>=10.4,<13
+openpyxl>=3.1,<4
+sse-starlette>=2.2,<4
+regex>=2024.11

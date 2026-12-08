@@ -1,0 +1,23 @@
+/configs/runner.yaml
+/runner_data/
+/.venv/
+__pycache__/
+.pytest_cache/
+/configs/server.yaml
+/server_data/
+/frontend/node_modules/
+/frontend/dist/
+
+# Local configuration, backups and generated files
+/configs/*
+!/configs/*.example.yaml
+*.bak
+.env
+.env.*
+!.env.example
+/pip-*/
+/pytest-of-*/
+/tmp_art_export/
+*.py[cod]
+/.dsh/
+/.test-tmp/

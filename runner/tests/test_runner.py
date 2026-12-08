@@ -1,0 +1,308 @@
+import asyncio
+import hashlib
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import Workbook
+from PIL import Image
+
+from runner.app.adapters import unity_batch
+from runner.app.config import Settings, read_json, write_json
+from runner.app.lock import DirectoryLocks
+from runner.app.main import create_app
+
+AUTH = {'X-Runner-Token': 'local-test-only'}
+UNITY_REL = 'trunk/config/3dclient'
+SPRITES = f'{UNITY_REL}/Assets/_Resource/UI/UISprite'
+
+
+def configuration(tmp_path, svn_exe=sys.executable):
+    return Settings.model_validate({'runner': {'token': AUTH['X-Runner-Token'], 'data_dir': tmp_path / 'data',
+        'defaults': {'svn_exe': svn_exe, 'unity_exe': sys.executable, 'ite_exe': sys.executable}},
+        'projects': {'test': {'name': '测试','target_lang': 'zh-TW', 'trunk_local_root': tmp_path / 'trunk-copy',
+            'branch_local_root': tmp_path / 'branch-copy', 'art_export_root': tmp_path / 'art',
+            'export_modules': [{'name': 'UISprite', 'relative_path': SPRITES, 'auto_create_atlas': True,
+                                'auto_packing': True, 'packing_type': 'UIAtlas'}]}}})
+
+
+def job(client, response, status='SUCCEEDED'):
+    assert response.status_code == 202, response.text
+    job_id = response.json()['job_id']
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        result = client.get(f'/api/v1/jobs/{job_id}').json()
+        if result['status'] in ('FAILED', 'SUCCEEDED'):
+            assert result['status'] == status, result
+            return result
+        time.sleep(0.02)
+    pytest.fail(f'任务未按时结束：{job_id}')
+
+
+def test_health_auth_path_and_docs(tmp_path):
+    with TestClient(create_app(configuration(tmp_path))) as client:
+        assert client.get('/health').json()['status'] == 'ok'
+        assert client.get('/docs').text.count('跳至接口文档') == 1
+        assert client.get('/api/v1/jobs/' + '0' * 32).status_code == 401
+        assert '/api/v1/jobs/{job_id}/logs' in client.get('/openapi.json').json()['paths']
+        response = client.get('/api/v1/files/preview', headers=AUTH, params={
+            'project_id': 'test', 'batch_code': 'UI1-2', 'module': 'UISprite', 'rel_path': r'..\外部.png'})
+        assert response.status_code == 400 and response.json()['error']['code'] == 'INVALID_PATH'
+
+
+def test_read_only_scan_metadata_and_allowlist(tmp_path):
+    settings = configuration(tmp_path)
+    project = settings.project('test')
+    root = project.trunk_local_root / 'art'
+    root.mkdir(parents=True)
+    picture = root / 'HD.PNG'
+    Image.new('RGB', (13, 7)).save(picture)
+    (root / 'sample.jpg').write_bytes(b'sample')
+    (root / 'ignored.txt').write_bytes(b'ignored')
+    for folder in ('.git', '.svn'):
+        (root / folder).mkdir()
+        (root / folder / 'hidden.png').write_bytes(b'hidden')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'outside.png').write_bytes(b'outside')
+    linked = False
+    if sys.platform == 'win32':
+        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(root / 'linked'), str(outside)], capture_output=True)
+        linked = result.returncode == 0
+    else:
+        (root / 'linked').symlink_to(outside, target_is_directory=True)
+        linked = True
+
+    body = {'project_id': 'test', 'repo_side': 'trunk', 'rel_path': 'art', 'pattern': '*.png,*.jpg',
+            'max_results': 1, 'inspect_image_size': True}
+    with TestClient(create_app(settings)) as client:
+        assert client.post('/api/v1/files/scan', json=body).status_code == 401
+        response = client.post('/api/v1/files/scan', headers=AUTH, json=body)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data['root_rel_path'] == 'art' and data['total_matched'] == 2 and data['truncated']
+        assert len(data['files']) == 1
+        item = data['files'][0]
+        assert (item['rel_path'], item['size_bytes'], item['width'], item['height']) == ('HD.PNG', picture.stat().st_size, 13, 7)
+        assert item['mtime'].endswith('+00:00')
+        paths = ['../outside', str(outside), 'art/.svn', 'art/.git', 'art/../art']
+        if linked:
+            paths.append('art/linked')
+        for path in paths:
+            rejected = client.post('/api/v1/files/scan', headers=AUTH, json={**body, 'rel_path': path})
+            assert rejected.status_code == 400 and rejected.json()['error']['code'] == 'INVALID_PATH', path
+        assert client.post('/api/v1/files/scan', headers=AUTH, json={**body, 'repo_side': 'branch'}).status_code == 404
+
+
+def test_merge_excel_backups_and_job_restart(tmp_path):
+    settings = configuration(tmp_path)
+    project = settings.project('test')
+    project.art_export_root.mkdir()
+    project.scripts.mkdir(parents=True)
+    game = project.scripts / 'game.json'
+    original = {'原文': {'String': '原文', 'Translate': '旧', 'SourceFiles': ['$Lua$/文件.lua']}}
+    write_json(game, original)
+    excel = project.art_export_root / '回传.xlsx'
+    workbook = Workbook()
+    for row in [('原文', '译文'), ('原文', '新'), ('新原文', '新译文')]:
+        workbook.active.append(row)
+    workbook.save(excel)
+    workbook.close()
+    body = {'project_id': 'test', 'excel_path': '回传.xlsx'}
+    with TestClient(create_app(settings), headers=AUTH) as client:
+        headers = {'Idempotency-Key': 'sample-key'}
+        response = client.post('/api/v1/translate/merge-excel', json=body, headers=headers)
+        result = job(client, response)
+        job_id = result['job_id']
+        assert result['result']['added'] == result['result']['updated'] == 1
+        assert read_json(Path(result['result']['backup_path'])) == original
+        assert read_json(game)['原文']['SourceFiles'] == ['$Lua$/文件.lua']
+        assert client.post('/api/v1/translate/merge-excel', json=body, headers=headers).json()['job_id'] == job_id
+        assert client.post('/api/v1/translate/merge-excel', json={**body, 'excel_path': '其他.xlsx'}, headers=headers).status_code == 409
+        sse = client.get(f'/api/v1/jobs/{job_id}/logs')
+        assert 'event: log' in sse.text and 'event: done' in sse.text
+        last_id = [line.split(': ')[1] for line in sse.text.splitlines() if line.startswith('id: ')][-1]
+        replay = client.get(f'/api/v1/jobs/{job_id}/logs', headers={'Last-Event-ID': last_id})
+        assert 'event: log' not in replay.text and 'event: done' in replay.text
+    with TestClient(create_app(settings), headers=AUTH) as client:
+        assert client.get(f'/api/v1/jobs/{job_id}').json()['status'] == 'SUCCEEDED'
+        assert client.post('/api/v1/translate/merge-excel', json=body, headers=headers).json()['job_id'] == job_id
+
+
+def test_directory_and_unity_locks(tmp_path):
+    async def run():
+        locks = DirectoryLocks(1)
+        async with locks.hold(tmp_path), locks.unity():
+            assert locks.locked(tmp_path / 'nested') and locks.unity_in_use == 1
+            entered = asyncio.Event()
+
+            async def nested():
+                async with locks.hold(tmp_path / 'nested'):
+                    entered.set()
+
+            task = asyncio.create_task(nested())
+            await asyncio.sleep(0)
+            assert not entered.is_set()
+        await task
+        assert entered.is_set() and not locks.locked(tmp_path)
+    asyncio.run(run())
+
+
+SVN, SVNADMIN = shutil.which('svn'), shutil.which('svnadmin')
+
+
+@pytest.mark.skipif(not SVN or not SVNADMIN, reason='需要本机 svn 和 svnadmin')
+def test_local_svn_export_filter_validate_import_revert_and_commit(tmp_path, monkeypatch):
+    settings = configuration(tmp_path, SVN)
+    project = settings.project('test')
+    repository = tmp_path / 'repo'
+    subprocess.run([SVNADMIN, 'create', str(repository)], check=True)
+
+    def svn(command, *args):
+        return subprocess.run([SVN, command, '--non-interactive', '--trust-server-cert', *map(str, args)],
+                              check=True, capture_output=True)
+
+    trunk = project.trunk_local_root
+    branch = project.branch_local_root
+    svn('checkout', repository.as_uri(), trunk)
+    root = trunk / SPRITES / '图集'
+    root.mkdir(parents=True)
+    picture = root / '图 @ 1.png'
+    deleted = root / '将删除.png'
+    drop = root / '移除.png'
+    for path in (picture, deleted, drop):
+        Image.new('RGB', (8, 8), 'red').save(path)
+    entry = trunk / UNITY_REL / unity_batch.ENTRY
+    entry.parent.mkdir(parents=True)
+    entry.write_text('// 测试入口占位', encoding='utf-8')
+    svn('add', trunk / 'trunk')
+    svn('commit', trunk, '-m', '初始图片')
+    svn('checkout', repository.as_uri(), branch)
+    svn('delete', deleted)
+    Image.new('RGB', (8, 8), 'blue').save(picture)
+    outside = trunk / 'trunk' / '外部图.png'
+    Image.new('RGB', (8, 8), 'red').save(outside)
+    svn('add', outside)
+    svn('commit', trunk, '-m', '修改图片')
+
+    def build(exe, unity, target, job_id, action, params, directory, timeout, log):
+        assert target == 'Android' and action == 'REBUILD_ATLAS_AND_BUNDLE'
+        assert params['atlas_sprite_dirs'] == ['Assets/_Resource/UI/UISprite/图集']
+        assert params['bundle_ui_atlas']
+        (unity / 'generated.txt').write_text('构建产物', encoding='utf-8')
+        log('Unity 模拟运行：图集已构建')
+        return {'job_id': job_id, 'success': True}
+
+    monkeypatch.setattr(unity_batch, 'run_unity', build)
+    with TestClient(create_app(settings), headers=AUTH) as client:
+        def post(url, **payload):
+            return client.post('/api/v1/' + url, json={'project_id': 'test', **payload})
+
+        logs = post('svn/log', repo_side='trunk', rel_path=SPRITES, limit=500).json()
+        assert [entry['rev'] for entry in logs] == [2, 1]
+        assert set(logs[0]) == {'rev', 'author', 'date', 'message'}
+        detailed = post('svn/log', repo_side='trunk', rel_path=SPRITES, verbose=True,
+                        path_filter='* @ 1.PNG', keyword='修改').json()
+        assert [entry['rev'] for entry in detailed] == [2]
+        assert detailed[0]['changed_paths'] == [{'action': 'M', 'path': f'/{SPRITES}/图集/图 @ 1.png'}]
+        assert post('svn/log', repo_side='trunk', rel_path=SPRITES, keyword='外部图').json() == []
+        keyword_only = post('svn/log', repo_side='trunk', rel_path=SPRITES, keyword='将删除.PNG').json()
+        assert [entry['rev'] for entry in keyword_only] == [2, 1]
+        assert 'changed_paths' not in keyword_only[0]
+        assert post('svn/log', repo_side='trunk', rel_path=SPRITES, verbose=True, limit=201).status_code == 422
+        evidence_path = picture.relative_to(trunk / UNITY_REL).as_posix()
+        verified = post('svn/revision-files', revision=2, paths=[evidence_path])
+        assert verified.status_code == 200
+        assert verified.json() == [{'path': evidence_path, 'sha256': hashlib.sha256(picture.read_bytes()).hexdigest()}]
+        assert post('svn/revision-files', revision=1, paths=[evidence_path]).status_code == 409
+        assert post('svn/revision-files', revision=2, paths=['../图.png']).status_code == 400
+        export_request = {'modules': [{'name': 'UISprite', 'version_range': '1-2'}]}
+        exported = job(client, post('export/images', **export_request))['result']
+        batch_code = exported['batch_code']
+        assert batch_code == 'UI1-2'
+        assert read_json(Path(exported['version_path'])) == {'VersionDic': {'UISprite': '1-2'}}
+        files = exported['modules'][0]['files']
+        assert {entry['rel_path'] for entry in files} == {'图集/图 @ 1.png', '图集/移除.png'}
+        retained = next(entry for entry in files if '@' in entry['rel_path'])
+        rel = retained['rel_path']
+        filtered = job(client, post('filter/package', batch_code=batch_code, module_name='UISprite',
+                                    keep_items=[{'rel_path': rel}], generate_zip=True))['result']
+        assert filtered['removed'] == 1 and Path(filtered['zip_path']).is_file()
+        batch = Path(exported['batch_path'])
+        art = batch / 'UISprite' / rel
+        Image.new('RGB', (8, 8), 'green').save(art)
+        Path(exported['version_path']).unlink()  # 模拟清单已落盘、兼容版索引尚未写入。
+        assert job(client, post('export/images', **export_request))['result'] == exported
+        assert read_json(Path(exported['version_path'])) == {'VersionDic': {'UISprite': '1-2'}}
+        preview = client.get('/api/v1/files/preview', params={'project_id': 'test', 'batch_code': batch_code,
+                            'module': 'UISprite', 'rel_path': rel, 'thumb': True})
+        assert preview.headers['content-type'] == 'image/png'
+        expected = {'module': 'UISprite', 'rel_path': rel, 'width': 8, 'height': 8, 'src_md5': retained['md5']}
+        result = post('validate/returned-images', batch_code=batch_code, mode='partial', expected_items=[expected]).json()
+        assert result['valid'] and result['checked'] == 1
+        fixture = job(client, post('import/apply-and-build', batch_code=batch_code, mode='partial',
+                                  modules=['UISprite'], build_target='Android'))['result']
+        branch_image = branch / SPRITES / rel
+        assert fixture['applied_files'] == [f'{SPRITES}/{rel}']
+        assert branch_image.read_bytes() == art.read_bytes()
+        assert {'M', '?'} == {entry['status'] for entry in post('svn/status', target_paths=[UNITY_REL]).json()}
+        job(client, post('import/revert', backup_id=fixture['backup_id']))
+        assert post('svn/status', target_paths=[UNITY_REL]).json() == []
+        assert branch_image.read_bytes() == picture.read_bytes()
+
+        Image.new('RGB', (8, 8), 'white').save(branch_image)
+        other = branch / SPRITES / '图集/移除.png'
+        Image.new('RGB', (8, 8), 'black').save(other)
+        originals = (branch_image.read_bytes(), other.read_bytes())
+        dirty_request = {'batch_code': batch_code, 'mode': 'partial', 'modules': ['UISprite'],
+                         'build_target': 'Android'}
+        blocked = job(client, post('import/apply-and-build', **dirty_request), 'FAILED')
+        assert blocked['error']['code'] == 'DIRTY_WORKING_COPY'
+        dirty_import = job(client, post('import/apply-and-build', **dirty_request, allow_dirty_workspace=True))['result']
+        job(client, post('import/revert', backup_id=dirty_import['backup_id']))
+        assert (branch_image.read_bytes(), other.read_bytes()) == originals
+        job(client, post('svn/commit', paths=[f'{SPRITES}/{rel}'], message='只提交选中的图片'))
+        assert [row['path'] for row in post('svn/status', target_paths=[UNITY_REL]).json()] == [f'{SPRITES}/图集/移除.png']
+
+        deleted_dir = branch / SPRITES / '图集'
+        svn('delete', '--force', deleted_dir)
+        rejected = job(client, post('svn/commit', paths=[f'{SPRITES}/图集'], message='不能提交目录'), 'FAILED')
+        assert rejected['error']['code'] == 'COMMIT_FILE_REQUIRED'
+
+
+def test_unity_preflight_error_codes(tmp_path):
+    with pytest.raises(Exception) as missing:
+        unity_batch.preflight(tmp_path, sys.executable)
+    assert missing.value.info.code == 'HEADLESS_ENTRY_MISSING'
+    lock = tmp_path / 'Temp/UnityLockfile'
+    lock.parent.mkdir()
+    lock.touch()
+    with pytest.raises(Exception) as occupied:
+        unity_batch.preflight(tmp_path, sys.executable)
+    assert occupied.value.info.code == 'UNITY_PROJECT_IN_USE'
+
+
+def test_unity_deduplicates_windows_child_environment(tmp_path, monkeypatch):
+    inherited = {'Path': r'C:\Windows', 'PATH': r'D:\Tools;C:\Windows', 'SystemRoot': r'C:\Windows'}
+    monkeypatch.setattr(unity_batch, 'os', SimpleNamespace(name='nt', environ=inherited))
+    entry = tmp_path / unity_batch.ENTRY
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+
+    def fake_run(exe, args, timeout, log, *, env, **kwargs):
+        assert env == {'PATH': r'D:\Tools;C:\Windows', 'SYSTEMROOT': r'C:\Windows'}
+        assert 'Path' in inherited and 'PATH' in inherited
+        output = Path(args[args.index('-uetResult') + 1])
+        write_json(output, {'job_id': 'a' * 32, 'success': True, 'duration_ms': 1,
+                            'artifacts': [], 'warnings': [], 'error': None})
+        return 0, '', ''
+
+    monkeypatch.setattr(unity_batch, 'run_process', fake_run)
+    result = unity_batch.run_unity(sys.executable, tmp_path, 'Win64', 'a' * 32,
+                                  'REBUILD_ATLAS_AND_BUNDLE', {}, tmp_path / 'job', 30, lambda _: None)
+    assert result['success']

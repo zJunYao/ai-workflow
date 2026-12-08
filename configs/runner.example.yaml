@@ -1,0 +1,56 @@
+runner:
+  host: 127.0.0.1
+  port: 8081
+  token: ''  # 启动前通过 RUNNER_TOKEN 注入；Server 必须使用同一令牌。
+  max_unity_concurrency: 1
+  data_dir: runner_data
+  defaults:
+    # 使用 PATH 中的可执行文件名，或替换为安装位置的绝对路径。
+    svn_exe: svn.exe
+    ite_exe: ImageTextExtractor.exe
+    unity_exe: Unity.exe
+    build_target: Win64
+    svn_timeout_seconds: 300
+    ite_timeout_seconds: 300
+    unity_timeout_seconds: 1800
+
+# 以下均为虚构示例。部署时替换为各自的工作副本和美术目录，并同步 Server 配置。
+projects:
+  demo-zh:
+    name: 示例项目（繁体中文）
+    target_lang: zh-TW
+    trunk_local_root: 'C:/ExampleWorkspace/trunk'
+    branch_local_root: 'C:/ExampleWorkspace/branches/zh'
+    art_export_root: 'C:/ExampleWorkspace/art/zh'
+    res_size_limit_bytes: 5242880
+    unity_project_relative_path: Game
+    export_modules: &demo_modules
+      - name: UISprite
+        relative_path: Game/Assets/UI/Sprites
+        ignore_folders: []
+        reverse_ignore: false
+        auto_create_atlas: true
+        auto_packing: true
+        packing_type: UIAtlas
+      - name: UITexture
+        relative_path: Game/Assets/UI/Textures
+        ignore_folders: []
+        reverse_ignore: false
+        auto_create_atlas: false
+        auto_packing: true
+        packing_type: UITexture
+      - name: Texture
+        relative_path: Game/Assets/Effects/Textures
+        ignore_folders: [SampleEffects]
+        reverse_ignore: true
+        auto_create_atlas: false
+        auto_packing: false
+        packing_type: 'None'
+  demo-en:
+    name: 示例项目（英文）
+    target_lang: en
+    trunk_local_root: 'C:/ExampleWorkspace/trunk'
+    branch_local_root: 'C:/ExampleWorkspace/branches/en'
+    art_export_root: 'C:/ExampleWorkspace/art/en'
+    unity_project_relative_path: Game
+    export_modules: *demo_modules
