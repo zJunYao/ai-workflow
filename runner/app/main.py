@@ -146,7 +146,8 @@ def create_app(settings: Settings | None = None, *, settings_path=None) -> FastA
                                'trunk_ok': available(item.trunk_local_root.is_dir),
                                'branch_ok': available(item.branch_local_root.is_dir),
                                'art_export_ok': available(item.art_export_root.is_dir),
-                               'headless_entry_ok': available(lambda: inside(item.unity_project, unity_batch.ENTRY).is_file()),
+                                'headless_entry_ok': available(lambda: inside(item.unity_project, 'Assets').is_dir()
+                                                               and unity_batch.TEMPLATE.is_file()),
                            } for name, item in config.projects.items()}}}
 
     @api.get('/config', tags=['设置'])

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from config_files import read_yaml, save_yaml
 from runner.app.main import create_app as create_runner
+from server.app.ai import project_detect
 from server.app.main import create_app
 
 
@@ -179,8 +180,6 @@ def test_project_detect_discovers_assets_and_uses_ai(fake, tmp_path, monkeypatch
     unity = branch / 'trunk/config/3dclient'
     data_dir = unity / 'Assets/unity-editor-tools/DataAsset'
     data_dir.mkdir(parents=True)
-    (unity / 'Assets/unity-editor-tools/Editor/Headless').mkdir(parents=True)
-    (unity / 'Assets/unity-editor-tools/Editor/Headless/UETHeadlessEntry.cs').write_text('// ok', encoding='utf-8')
     (trunk / 'trunk/config/3dclient/Assets/_Resource/UI/UISprite').mkdir(parents=True)
     (data_dir / 'SettingWindowData.asset').write_text(
         f"%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  ArtExportPath: '{art}'\n"
@@ -205,6 +204,18 @@ def test_project_detect_discovers_assets_and_uses_ai(fake, tmp_path, monkeypatch
         encoding='utf-8',
     )
 
+    trunk_url = 'svn://svn.example.invalid/f8/trunk/config/3dclient'
+    branch_url = 'svn://svn.example.invalid/f8th/trunk/config/3dclient'
+    svn_urls = {trunk / 'trunk/config/3dclient': trunk_url, unity: branch_url}
+    probes = []
+
+    def probe(exe, directory):
+        probes.append(directory)
+        return svn_urls.get(directory, '')
+
+    monkeypatch.setattr(project_detect, '_find_svn_exe', lambda: 'svn')
+    monkeypatch.setattr(project_detect, '_probe_svn_url', probe)
+
     app = fake.app()
     with TestClient(app) as client:
         async def fake_ai(messages, *, secrets):
@@ -212,6 +223,7 @@ def test_project_detect_discovers_assets_and_uses_ai(fake, tmp_path, monkeypatch
                 'project_id': 'f8th',
                 'name': 'F8 泰国分支',
                 'target_lang': 'th-TH',
+                'trunk_svn_url': 'svn://svn.example.invalid/ai-guess',
                 'summary': '已从 UET 资产与翻译配置解析出泰国分支完整参数。',
             }
 
@@ -233,3 +245,16 @@ def test_project_detect_discovers_assets_and_uses_ai(fake, tmp_path, monkeypatch
         assert data['status_paths'] == ['trunk/config/3dclient/Translated/3dscripts/lua_source']
         assert data['checks'] == {'trunk_ok': True, 'branch_ok': True, 'art_export_ok': True, 'headless_entry_ok': True}
         assert len(data['discovered_files']) == 4
+        assert probes == [trunk, trunk / 'trunk/config/3dclient', branch, unity]
+        assert data['trunk_svn_url'] == trunk_url and data['branch_svn_url'] == branch_url
+
+        probes.clear()
+        manual_url = 'svn://svn.example.invalid/manual-trunk'
+        svn_urls[branch] = 'svn://svn.example.invalid/branch-root'
+        manual = client.post('/api/projects/detect', json={
+            'branch_local_root': str(branch), 'trunk_svn_url': manual_url,
+        })
+        assert manual.status_code == 200, manual.text
+        assert manual.json()['trunk_svn_url'] == manual_url
+        assert manual.json()['branch_svn_url'] == svn_urls[branch]
+        assert probes == [branch]

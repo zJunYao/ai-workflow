@@ -50,7 +50,7 @@ if (!(Test-Path configs/runner.yaml)) { Copy-Item configs/runner.example.yaml co
 | Server：`configs/server.yaml` | `runner.base_url` 指向执行端。`projects` 用于初始化数据库；已有数据库请在系统设置中管理项目。`qa_workspaces` 按项目 ID 配置回传根 `art_root`、分支根 `branch_root`、Unity 相对路径及模块映射；若翻译涉及嵌套工作副本，也要配置 `status_paths`。 |
 | Runner：`configs/runner.yaml` | 在 `runner.defaults` 配置 `svn_exe`、`ite_exe`、`unity_exe`。在 `projects` 配置对应项目 ID、主干和分支的绝对白名单根、`art_export_root` 和导出模块。确认 Web 质检和 Runner 看到的是同一批回传文件。 |
 
-构建账号须有 SVN 认证、共享目录读写权限和 Unity 授权；共享目录优先使用 UNC 路径，不要依赖交互式登录的映射盘。无头构建还要求**目标 Unity 工程**提供适配的 `UETHeadlessEntry` 与翻译批处理支持。默认构建目标为 `Win64`，其他目标需要相应的 Unity 支持模块。真实联调请使用独立工作副本，并核对项目侧编辑器脚本是否会自行提交 SVN。
+构建账号须有 SVN 认证、共享目录读写权限和 Unity 授权；共享目录优先使用 UNC 路径，不要依赖交互式登录的映射盘。执行无头任务时，Runner 会将[平台入口模板](runner/unity_bridge/UETHeadlessEntry.cs)临时注入目标工程，Unity 退出后清理；已有入口脚本会直接复用。目标工程须有 `Assets` 和入口依赖的编辑器工具；文本翻译还要求 `TranslateTool` 支持批处理并在批处理模式下跳过弹窗。默认构建目标为 `Win64`，其他目标需要相应的 Unity 支持模块。真实联调请使用独立工作副本，并核对项目侧编辑器脚本是否会自行提交 SVN。
 
 视觉模型默认关闭，图片可走 OCR 初筛，无法判断的留给人工。启用时设置 `llm.vlm_enabled`、受信任的 OpenAI 兼容 `llm.base_url` 和 `llm.vlm_model`；通过 `VLM_API_KEY` 注入密钥。文本模型留空可复用视觉模型；不使用副驾驶可设 `llm.copilot_enabled: false`。可用 `TRIAGE_WEBHOOK_URL` 配置企微、钉钉或飞书群通知。检查模型和通知的接收方，再允许发送项目内容。
 
@@ -64,6 +64,8 @@ if (!(Test-Path configs/runner.yaml)) { Copy-Item configs/runner.example.yaml co
 图集诊断只读配置的 `UISprite` 工作副本，输入一级图集目录名即可。面积占比不计打包间距，仅用于预判，不能替代实际 Unity 构建。
 
 ## 分开运行与开发
+
+完成本机快速开始中的依赖安装和配置后，也可以在仓库根目录运行 `npm.cmd run dev`，或使用开发工具的启动开发服务器按钮。该入口会先构建前端，再通过 `start_local.py` 同时启动 Web 和 Runner，工作台地址为 `http://127.0.0.1:8000/`。这是一键本机运行入口，不提供前端热更新；修改前端后需重新启动，或使用下文的前端开发命令。用 `Ctrl+C` 关闭两个服务。
 
 分别启动时，请通过部署环境为两个进程注入**同一个强随机 `RUNNER_TOKEN`**，不要使用模板占位值。可用 `SERVER_CONFIG`、`RUNNER_CONFIG` 指定配置文件。在两个 PowerShell 窗口分别从仓库根目录执行：
 

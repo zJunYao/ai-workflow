@@ -124,9 +124,13 @@ function ProjectEditor({ project, config, saved, cancel }: {
       setDetectedChecks(detected.checks);
       const parts: string[] = [];
       if (detected.discovered_files.length) parts.push(`发现 ${detected.discovered_files.length} 个工程配置文件`);
+      if (detected.notes.length) parts.push(detected.notes.join('；'));
       if (detected.ai_analyzed && detected.ai_summary) parts.push(`AI 分析：${detected.ai_summary}`);
-      else if (detected.notes.length) parts.push(detected.notes.join('；'));
-      const summary = parts.length ? parts.join('；') + '。' : '已完成配置检测。';
+      const unfilledSvn: string[] = [];
+      if (detected.checks.trunk_ok && !merged.trunk_svn_url) unfilledSvn.push('主干');
+      if (detected.checks.branch_ok && !merged.branch_svn_url) unfilledSvn.push('分支');
+      if (unfilledSvn.length) parts.push(`${unfilledSvn.join('和')} SVN 地址未能自动填充，可留空或手动填写，不影响保存`);
+      const summary = parts.length ? parts.map((part) => part.replace(/[。；]+$/u, '')).join('；') + '。' : '已完成配置检测。';
       const missing: string[] = [];
       if (!resolvedId.trim()) missing.push('项目标识');
       if (!merged.name.trim()) missing.push('项目名称');
@@ -153,9 +157,9 @@ function ProjectEditor({ project, config, saved, cancel }: {
         <input required value={form[key]} onChange={(e) => { setDetectedChecks(null); change(key, e.target.value); }} /></label>)}
       <label><span className="settings-label">Unity 工程相对路径 <Check value={detectedChecks ? detectedChecks.headless_entry_ok : current?.unity_project_relative_path === form.unity_project_relative_path && current?.branch_local_root === form.branch_local_root ? checks?.headless_entry_ok : undefined} /></span>
         <input required value={form.unity_project_relative_path} onChange={(e) => { setDetectedChecks(null); change('unity_project_relative_path', e.target.value); }} />
-        <small className="muted">状态检测的是分支工程中的 UETHeadlessEntry.cs。</small></label>
-      <label>主干 SVN 地址<input value={form.trunk_svn_url} onChange={(e) => change('trunk_svn_url', e.target.value)} /></label>
-      <label>分支 SVN 地址<input value={form.branch_svn_url} onChange={(e) => change('branch_svn_url', e.target.value)} /></label>
+        <small className="muted">状态检测分支 Unity 工程的 Assets 目录；执行无头任务时由 Runner 自动临时注入入口脚本。</small></label>
+      <label>主干 SVN 地址（选填）<input value={form.trunk_svn_url} onChange={(e) => change('trunk_svn_url', e.target.value)} /></label>
+      <label>分支 SVN 地址（选填）<input value={form.branch_svn_url} onChange={(e) => change('branch_svn_url', e.target.value)} /></label>
     </div>
     <label>文本翻译状态目录（每行一个分支相对路径）<textarea rows={3} value={statusPaths} onChange={(e) => setStatusPaths(e.target.value)} /></label>
     <h3>导出模块</h3><ModuleEditor modules={form.export_modules_json} change={(value) => change('export_modules_json', value)} json={json} setJson={setJson} />

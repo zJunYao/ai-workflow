@@ -1,0 +1,10 @@
+{
+  "name": "uet-workflow-platform",
+  "version": "0.2.0",
+  "private": true,
+  "scripts": {
+    "dev": "npm run build && npm start",
+    "build": "npm --prefix frontend run build",
+    "start": ".venv\\Scripts\\python.exe start_local.py"
+  }
+}

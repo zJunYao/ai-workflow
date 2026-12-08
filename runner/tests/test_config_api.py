@@ -6,7 +6,6 @@ from fastapi.testclient import TestClient
 import config_files
 from runner.app.config import load_config
 from runner.app.main import create_app
-from runner.app.adapters.unity_batch import ENTRY
 from runner.tests.test_runner import AUTH, configuration
 
 
@@ -29,9 +28,8 @@ def test_config_auth_checks_merge_and_backup(tmp_path, monkeypatch):
     with TestClient(app) as client:
         assert client.get(url).status_code == 401
         auth = {'X-Runner-Token': token}
-        entry = app.state.config.projects['test'].unity_project / ENTRY
-        entry.parent.mkdir(parents=True)
-        entry.touch()
+        assets = app.state.config.projects['test'].unity_project / 'Assets'
+        assets.mkdir(parents=True)
         result = client.get(url, headers=auth)
         assert result.status_code == 200
         assert result.headers['Cache-Control'] == 'no-store'

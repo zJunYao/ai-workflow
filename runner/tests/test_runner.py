@@ -16,6 +16,7 @@ from runner.app.adapters import unity_batch
 from runner.app.config import Settings, read_json, write_json
 from runner.app.lock import DirectoryLocks
 from runner.app.main import create_app
+from runner.app.schemas import RunnerError
 
 AUTH = {'X-Runner-Token': 'local-test-only'}
 UNITY_REL = 'trunk/config/3dclient'
@@ -275,16 +276,73 @@ def test_local_svn_export_filter_validate_import_revert_and_commit(tmp_path, mon
         assert rejected['error']['code'] == 'COMMIT_FILE_REQUIRED'
 
 
-def test_unity_preflight_error_codes(tmp_path):
-    with pytest.raises(Exception) as missing:
+def test_unity_preflight_error_codes(tmp_path, monkeypatch):
+    with pytest.raises(RunnerError) as missing:
         unity_batch.preflight(tmp_path, sys.executable)
-    assert missing.value.info.code == 'HEADLESS_ENTRY_MISSING'
+    assert missing.value.info.code == 'UNITY_ASSETS_MISSING'
+
+    (tmp_path / 'Assets').mkdir()
+    unity_batch.preflight(tmp_path, sys.executable)
+    monkeypatch.setattr(unity_batch, 'TEMPLATE', tmp_path / 'missing.cs')
+    with pytest.raises(RunnerError) as missing_template:
+        unity_batch.preflight(tmp_path, sys.executable)
+    assert missing_template.value.info.code == 'HEADLESS_ENTRY_MISSING'
+
     lock = tmp_path / 'Temp/UnityLockfile'
     lock.parent.mkdir()
     lock.touch()
-    with pytest.raises(Exception) as occupied:
+    with pytest.raises(RunnerError) as occupied:
         unity_batch.preflight(tmp_path, sys.executable)
     assert occupied.value.info.code == 'UNITY_PROJECT_IN_USE'
+
+
+@pytest.mark.parametrize('failure', [None, 'UNITY_FAILED', 'UNITY_TIMEOUT'])
+def test_unity_cleans_injected_entry(tmp_path, monkeypatch, failure):
+    assets = tmp_path / 'Assets'
+    assets.mkdir()
+    entry = tmp_path / unity_batch.ENTRY
+    entry_meta = entry.with_suffix('.cs.meta')
+    created_dirs = [entry.parent, entry.parent.parent, entry.parent.parent.parent]
+
+    def fake_run(exe, args, timeout, log, **kwargs):
+        assert entry.read_bytes() == unity_batch.TEMPLATE.read_bytes()
+        entry_meta.touch()
+        for directory in created_dirs:
+            directory.with_suffix('.meta').touch()
+        if failure == 'UNITY_TIMEOUT':
+            raise RunnerError(failure, '模拟 Unity 超时', 504)
+        output = Path(args[args.index('-uetResult') + 1])
+        write_json(output, {'job_id': 'a' * 32, 'success': failure is None, 'duration_ms': 1,
+                            'artifacts': [], 'warnings': [], 'error': failure})
+        return (0 if failure is None else 1), '', ''
+
+    monkeypatch.setattr(unity_batch, 'run_process', fake_run)
+    run_args = (sys.executable, tmp_path, 'Win64', 'a' * 32,
+                'REBUILD_ATLAS_AND_BUNDLE', {}, tmp_path / 'job', 30, lambda _: None)
+    if failure is None:
+        assert unity_batch.run_unity(*run_args)['success']
+    else:
+        with pytest.raises(RunnerError) as error:
+            unity_batch.run_unity(*run_args)
+        assert error.value.info.code == failure
+    assert list(assets.iterdir()) == []
+
+
+def test_injection_preserves_existing_directory_and_metadata(tmp_path):
+    entry = tmp_path / unity_batch.ENTRY
+    entry.parent.mkdir(parents=True)
+    entry_meta = entry.with_suffix('.cs.meta')
+    entry_meta.write_bytes(b'original script meta')
+    folder_meta = entry.parent.with_suffix('.meta')
+    folder_meta.write_bytes(b'original folder meta')
+
+    with unity_batch.injected_headless_entry(tmp_path):
+        assert entry.is_file()
+
+    assert not entry.exists()
+    assert entry_meta.read_bytes() == b'original script meta'
+    assert folder_meta.read_bytes() == b'original folder meta'
+    assert entry.parent.is_dir()
 
 
 def test_unity_deduplicates_windows_child_environment(tmp_path, monkeypatch):
@@ -292,11 +350,14 @@ def test_unity_deduplicates_windows_child_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(unity_batch, 'os', SimpleNamespace(name='nt', environ=inherited))
     entry = tmp_path / unity_batch.ENTRY
     entry.parent.mkdir(parents=True)
-    entry.touch()
+    entry.write_bytes(b'original script')
+    meta = entry.with_suffix('.cs.meta')
+    meta.write_bytes(b'original meta')
 
     def fake_run(exe, args, timeout, log, *, env, **kwargs):
         assert env == {'PATH': r'D:\Tools;C:\Windows', 'SYSTEMROOT': r'C:\Windows'}
         assert 'Path' in inherited and 'PATH' in inherited
+        assert entry.read_bytes() == b'original script'
         output = Path(args[args.index('-uetResult') + 1])
         write_json(output, {'job_id': 'a' * 32, 'success': True, 'duration_ms': 1,
                             'artifacts': [], 'warnings': [], 'error': None})
@@ -306,3 +367,5 @@ def test_unity_deduplicates_windows_child_environment(tmp_path, monkeypatch):
     result = unity_batch.run_unity(sys.executable, tmp_path, 'Win64', 'a' * 32,
                                   'REBUILD_ATLAS_AND_BUNDLE', {}, tmp_path / 'job', 30, lambda _: None)
     assert result['success']
+    assert entry.read_bytes() == b'original script'
+    assert meta.read_bytes() == b'original meta'
