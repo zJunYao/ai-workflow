@@ -240,7 +240,6 @@ def _deterministic_parse(state, body, discovered: dict[str, str], trunk_path: Pa
         guessed_trunk = _join_root_and_name(str(main_proj.get('RootPath', '')), str(main_proj.get('Name', '')))
         if guessed_trunk:
             trunk_raw = guessed_trunk
-            notes.append(f'从 SettingWindowData.asset 读取主干工作副本：{trunk_raw}')
             try:
                 trunk_path = safe_absolute(Path(trunk_raw))
             except (RunnerError, ValueError, OSError):
@@ -251,7 +250,6 @@ def _deterministic_parse(state, body, discovered: dict[str, str], trunk_path: Pa
         guessed_branch = _join_root_and_name(str(merge_proj.get('RootPath', '')), str(merge_proj.get('Name', '')))
         if guessed_branch:
             branch_raw = guessed_branch
-            notes.append(f'从 SettingWindowData.asset 读取分支工作副本：{branch_raw}')
             try:
                 branch_path = safe_absolute(Path(branch_raw))
             except (RunnerError, ValueError, OSError):
@@ -282,26 +280,7 @@ def _deterministic_parse(state, body, discovered: dict[str, str], trunk_path: Pa
             art_raw = str(art_path)
             notes.append(f'已建议美术导出目录：{art_raw}')
 
-    # 4. SVN 地址（优先 svn info，其次 SettingWindowData.asset）
-    svn_exe = _find_svn_exe()
-    trunk_svn_url = body.trunk_svn_url.strip()
-    branch_svn_url = body.branch_svn_url.strip()
-    if not trunk_svn_url and trunk_path and trunk_path.is_dir():
-        trunk_svn_url = _probe_workspace_svn_url(svn_exe, trunk_path, unity_rel)
-        if trunk_svn_url:
-            notes.append('已从工作副本读取主干 SVN 地址')
-        elif main_proj.get('SvnUrl'):
-            trunk_svn_url = str(main_proj['SvnUrl']).strip()
-            notes.append('已从工程配置填充主干 SVN 地址')
-    if not branch_svn_url and branch_path and branch_path.is_dir():
-        branch_svn_url = _probe_workspace_svn_url(svn_exe, branch_path, unity_rel)
-        if branch_svn_url:
-            notes.append('已从工作副本读取分支 SVN 地址')
-        elif merge_proj.get('SvnUrl'):
-            branch_svn_url = str(merge_proj['SvnUrl']).strip()
-            notes.append('已从工程配置填充分支 SVN 地址')
-
-    # 5. 导出模块（优先从 ExportWindowData.asset + ImportWindowData.asset 融合提取）
+    # 4. 导出模块（优先从 ExportWindowData.asset + ImportWindowData.asset 融合提取）
     export_modules = list(body.export_modules_json)
     if not export_modules:
         import_by_name = {}
@@ -347,7 +326,7 @@ def _deterministic_parse(state, body, discovered: dict[str, str], trunk_path: Pa
         export_modules = matched or [dict(mod) for mod in _DEFAULT_EXPORT_MODULES]
         notes.append(f'已自动填充 {len(export_modules)} 个标准导出模块')
 
-    # 6. 文本翻译状态目录（优先从 Translated/Scripts/config.json 读取）
+    # 5. 文本翻译状态目录（优先从 Translated/Scripts/config.json 读取）
     status_paths = [p.strip() for p in body.status_paths if p.strip()]
     if not status_paths and isinstance(translate_cfg.get('TranslatePatterns'), dict):
         extracted = []
@@ -385,8 +364,8 @@ def _deterministic_parse(state, body, discovered: dict[str, str], trunk_path: Pa
         'branch_local_root': branch_raw,
         'art_export_root': art_raw,
         'unity_project_relative_path': unity_rel,
-        'trunk_svn_url': trunk_svn_url,
-        'branch_svn_url': branch_svn_url,
+        'trunk_svn_url': body.trunk_svn_url.strip(),
+        'branch_svn_url': body.branch_svn_url.strip(),
         'export_modules_json': export_modules,
         'status_paths': status_paths,
         'notes': notes,
@@ -491,34 +470,41 @@ async def detect_project_config(state, body) -> dict:
                 if cleaned_status:
                     base['status_paths'] = list(dict.fromkeys(cleaned_status))
 
-    # 最终路径存在性校验
-    def _check_paths():
-        t_ok = b_ok = a_ok = h_ok = False
-        b_dir = None
-        if base['trunk_local_root']:
-            try:
-                t_ok = safe_absolute(Path(base['trunk_local_root'])).is_dir()
-            except (RunnerError, ValueError, OSError):
-                t_ok = False
-        if base['branch_local_root']:
-            try:
-                b_dir = safe_absolute(Path(base['branch_local_root']))
-                b_ok = b_dir.is_dir()
-            except (RunnerError, ValueError, OSError):
-                b_ok = False
+    # 路径确定后再探测 SVN，避免把初步解析的工作副本地址关联到新路径。
+    def _check_paths_and_detect_svn():
+        a_ok = h_ok = False
+        roots = {}
+        for side in ('trunk', 'branch'):
+            raw = base[f'{side}_local_root']
+            if raw:
+                try:
+                    directory = safe_absolute(Path(raw))
+                    if directory.is_dir():
+                        roots[side] = directory
+                except (RunnerError, ValueError, OSError):
+                    pass
         if base['art_export_root']:
             try:
                 a_ok = safe_absolute(Path(base['art_export_root'])).is_dir()
             except (RunnerError, ValueError, OSError):
                 a_ok = False
-        if b_dir and b_ok and base['unity_project_relative_path']:
+        unity_rel = base['unity_project_relative_path']
+        if 'branch' in roots and unity_rel:
             try:
-                h_ok = inside(b_dir, f"{base['unity_project_relative_path']}/Assets").is_dir()
+                h_ok = inside(roots['branch'], f'{unity_rel}/Assets').is_dir()
             except (RunnerError, ValueError, OSError):
                 h_ok = False
-        return {'trunk_ok': t_ok, 'branch_ok': b_ok, 'art_export_ok': a_ok, 'headless_entry_ok': h_ok}
+        svn_exe = _find_svn_exe() if any(not base[f'{side}_svn_url'] for side in roots) else None
+        for side, label in (('trunk', '主干'), ('branch', '分支')):
+            field = f'{side}_svn_url'
+            if svn_exe and side in roots and not base[field]:
+                base[field] = _probe_workspace_svn_url(svn_exe, roots[side], unity_rel)
+                if base[field]:
+                    base['notes'].append(f'已从工作副本读取{label} SVN 地址')
+        return {'trunk_ok': 'trunk' in roots, 'branch_ok': 'branch' in roots,
+                'art_export_ok': a_ok, 'headless_entry_ok': h_ok}
 
-    checks = await asyncio.to_thread(_check_paths)
+    checks = await asyncio.to_thread(_check_paths_and_detect_svn)
     return {
         **base,
         'checks': checks,

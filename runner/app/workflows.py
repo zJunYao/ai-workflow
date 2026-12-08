@@ -343,6 +343,8 @@ def import_build(settings: Settings, project: Project, request, svn: SvnCli, ctx
     if not batch.is_dir():
         raise RunnerError('BATCH_NOT_FOUND', '找不到要回导的批次。', 404)
     unity_batch.preflight(unity_project, exe)
+    if request.translate_types:
+        unity_batch.check_translate_tool(unity_project, 'TRANSLATE_APPLY')
     patterns = translation_config(project) if request.translate_types else {}
     scopes = {unity_project, *modules.values()}
     for pattern in patterns.values():
@@ -362,6 +364,8 @@ def import_build(settings: Settings, project: Project, request, svn: SvnCli, ctx
     if (baseline and not request.allow_dirty_workspace) or any(item.status in {'C', '~', '!'} for item in baseline.values()):
         raise RunnerError('DIRTY_WORKING_COPY', '更新后的目标工作区存在改动或冲突。', 409,
                           [entry.model_dump() for entry in baseline.values()])
+    if request.translate_types:
+        unity_batch.check_translate_tool(unity_project, 'TRANSLATE_APPLY')
 
     backup = ctx.directory / 'backup'
     backup.mkdir()

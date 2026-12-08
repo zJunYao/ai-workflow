@@ -125,7 +125,6 @@ function ProjectEditor({ project, config, saved, cancel }: {
       const parts: string[] = [];
       if (detected.discovered_files.length) parts.push(`发现 ${detected.discovered_files.length} 个工程配置文件`);
       if (detected.notes.length) parts.push(detected.notes.join('；'));
-      if (detected.ai_analyzed && detected.ai_summary) parts.push(`AI 分析：${detected.ai_summary}`);
       const unfilledSvn: string[] = [];
       if (detected.checks.trunk_ok && !merged.trunk_svn_url) unfilledSvn.push('主干');
       if (detected.checks.branch_ok && !merged.branch_svn_url) unfilledSvn.push('分支');

@@ -218,6 +218,8 @@ def test_project_detect_discovers_assets_and_uses_ai(fake, tmp_path, monkeypatch
 
     app = fake.app()
     with TestClient(app) as client:
+        ai_paths = {}
+
         async def fake_ai(messages, *, secrets):
             return {
                 'project_id': 'f8th',
@@ -225,6 +227,7 @@ def test_project_detect_discovers_assets_and_uses_ai(fake, tmp_path, monkeypatch
                 'target_lang': 'th-TH',
                 'trunk_svn_url': 'svn://svn.example.invalid/ai-guess',
                 'summary': '已从 UET 资产与翻译配置解析出泰国分支完整参数。',
+                **ai_paths,
             }
 
         class _DummySdk:
@@ -258,3 +261,38 @@ def test_project_detect_discovers_assets_and_uses_ai(fake, tmp_path, monkeypatch
         assert manual.json()['trunk_svn_url'] == manual_url
         assert manual.json()['branch_svn_url'] == svn_urls[branch]
         assert probes == [branch]
+
+        # 主干由 AI 替换，应使用最终的 Unity 相对路径。
+        new_trunk = tmp_path / 'new-trunk'
+        new_branch = tmp_path / 'new-branch'
+        for root in (new_trunk, new_branch):
+            (root / 'client/Assets').mkdir(parents=True)
+        ai_paths.update(trunk_local_root=str(new_trunk), branch_local_root=str(new_branch),
+                        unity_project_relative_path='client')
+        new_trunk_url = 'svn://svn.example.invalid/new/trunk/client'
+        svn_urls[new_trunk / 'client'] = new_trunk_url
+
+        probes.clear()
+        updated = client.post('/api/projects/detect', json={'branch_local_root': str(branch)}).json()
+        assert updated['trunk_local_root'] == str(new_trunk)
+        assert updated['trunk_svn_url'] == new_trunk_url
+        assert probes == [new_trunk, new_trunk / 'client', branch]
+
+        # 使用原分支目录发现工程配置，文件内的服务根地址不能填到分支地址栏。
+        svn_urls.clear()
+        unfilled = client.post('/api/projects/detect', json={'branch_local_root': str(branch)}).json()
+        assert unfilled['checks']['trunk_ok'] and unfilled['checks']['branch_ok']
+        assert unfilled['trunk_svn_url'] == unfilled['branch_svn_url'] == ''
+
+        # 从主干发现配置；没有填写分支且配置未提供分支路径时，由 AI 补齐。
+        trunk_data_dir = trunk / 'trunk/config/3dclient/Assets/unity-editor-tools/DataAsset'
+        trunk_data_dir.mkdir(parents=True)
+        (trunk_data_dir / 'SettingWindowData.asset').write_text('MonoBehaviour: {}\n', encoding='utf-8')
+        new_branch_url = 'svn://svn.example.invalid/new/branch/client'
+        svn_urls[new_branch / 'client'] = new_branch_url
+        probes.clear()
+        supplemented = client.post('/api/projects/detect', json={'trunk_local_root': str(trunk)}).json()
+        assert supplemented['branch_local_root'] == str(new_branch)
+        assert supplemented['branch_svn_url'] == new_branch_url
+        assert supplemented['checks']['headless_entry_ok']
+        assert probes == [trunk, trunk / 'client', new_branch, new_branch / 'client']

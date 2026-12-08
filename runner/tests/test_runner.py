@@ -13,6 +13,7 @@ from openpyxl import Workbook
 from PIL import Image
 
 from runner.app.adapters import unity_batch
+from runner.app.adapters.svn_cli import SvnCli
 from runner.app.config import Settings, read_json, write_json
 from runner.app.lock import DirectoryLocks
 from runner.app.main import create_app
@@ -296,13 +297,27 @@ def test_unity_preflight_error_codes(tmp_path, monkeypatch):
     assert occupied.value.info.code == 'UNITY_PROJECT_IN_USE'
 
 
-@pytest.mark.parametrize('failure', [None, 'UNITY_FAILED', 'UNITY_TIMEOUT'])
-def test_unity_cleans_injected_entry(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('failure, lock_entry', [
+    (None, False), ('UNITY_FAILED', False), ('UNITY_TIMEOUT', False),
+    (None, True), ('UNITY_FAILED', True), ('UNITY_TIMEOUT', True),
+])
+def test_unity_cleans_injected_entry(tmp_path, monkeypatch, failure, lock_entry):
     assets = tmp_path / 'Assets'
     assets.mkdir()
     entry = tmp_path / unity_batch.ENTRY
     entry_meta = entry.with_suffix('.cs.meta')
     created_dirs = [entry.parent, entry.parent.parent, entry.parent.parent.parent]
+    logs = []
+
+    if lock_entry:
+        unlink = Path.unlink
+
+        def locked_unlink(path, *args, **kwargs):
+            if path == entry:
+                raise PermissionError('模拟 Unity 仍占用入口')
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'unlink', locked_unlink)
 
     def fake_run(exe, args, timeout, log, **kwargs):
         assert entry.read_bytes() == unity_batch.TEMPLATE.read_bytes()
@@ -318,14 +333,143 @@ def test_unity_cleans_injected_entry(tmp_path, monkeypatch, failure):
 
     monkeypatch.setattr(unity_batch, 'run_process', fake_run)
     run_args = (sys.executable, tmp_path, 'Win64', 'a' * 32,
-                'REBUILD_ATLAS_AND_BUNDLE', {}, tmp_path / 'job', 30, lambda _: None)
-    if failure is None:
+                'REBUILD_ATLAS_AND_BUNDLE', {}, tmp_path / 'job', 30, logs.append)
+    expected_error = failure or ('HEADLESS_ENTRY_CLEANUP_FAILED' if lock_entry else None)
+    if expected_error is None:
         assert unity_batch.run_unity(*run_args)['success']
     else:
         with pytest.raises(RunnerError) as error:
             unity_batch.run_unity(*run_args)
-        assert error.value.info.code == failure
+        assert error.value.info.code == expected_error
+        if expected_error == 'UNITY_FAILED':
+            assert error.value.info.details['error'] == 'UNITY_FAILED'
+    if lock_entry:
+        assert entry.is_file() and not entry_meta.exists()
+        assert any(str(entry) in message and '清理失败' in message for message in logs)
+    else:
+        assert list(assets.iterdir()) == []
+
+
+def test_partial_headless_entry_write_is_cleaned_up(tmp_path, monkeypatch):
+    assets = tmp_path / 'Assets'
+    assets.mkdir()
+    entry = tmp_path / unity_batch.ENTRY
+    open_file = Path.open
+
+    class InterruptedWrite:
+        def __enter__(self):
+            self.file = open_file(entry, 'xb')
+            return self
+
+        def write(self, data):
+            self.file.write(data[:10])
+            raise OSError('模拟写入中断')
+
+        def __exit__(self, *args):
+            self.file.close()
+
+    def open_partial(path, mode='r', *args, **kwargs):
+        if path == entry and mode == 'xb':
+            return InterruptedWrite()
+        return open_file(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', open_partial)
+    with pytest.raises(OSError, match='模拟写入中断'):
+        with unity_batch.injected_headless_entry(tmp_path):
+            pytest.fail('未写完整的入口不能执行')
     assert list(assets.iterdir()) == []
+
+
+@pytest.mark.parametrize('action, route, options, legacy_code, guarded_code', [
+    ('TRANSLATE_EXPORT', 'translate/export', {},
+     'SaveTranslateVersions(versions);\nTortoiseSvnCommit(paths, comment);',
+     'SaveTranslateVersions(versions);\nif (!Application.isBatchMode)\n    TortoiseSvnCommit(paths, comment);'),
+    ('TRANSLATE_APPLY', 'import/apply-and-build', {'batch_code': 'UI1-2', 'modules': ['UISprite'], 'translate_types': ['Lua']},
+     'if (IsAutoSvnCommit())\n{\n    SvnCommitAllChanges(commitPaths, comment);\n}\n'
+     'else\n{\n    TortoiseSvnCommit(commitPaths, comment);\n}',
+     'if (IsAutoSvnCommit())\n{\n    SvnCommitAllChanges(commitPaths, comment);\n}\n'
+     'else if (!Application.isBatchMode)\n{\n    TortoiseSvnCommit(commitPaths, comment);\n}'),
+])
+def test_legacy_translation_stops_before_unity_or_svn(tmp_path, monkeypatch, action, route, options,
+                                                     legacy_code, guarded_code):
+    settings = configuration(tmp_path)
+    project = settings.projects['test']
+    source = project.unity_project / 'Assets/Editor/TranslateTool/TranslateTool.cs'
+    source.parent.mkdir(parents=True)
+    source.write_text(legacy_code, encoding='utf-8')
+    project.scripts.mkdir(parents=True)
+    write_json(project.scripts / 'config.json', {'TranslatePatterns': {
+        'Lua': {'Source': str(project.branch_local_root), 'Output': str(project.scripts)},
+    }})
+    (project.art_export_root / 'UI1-2').mkdir(parents=True)
+    monkeypatch.setattr(unity_batch, 'run_process', lambda *args, **kwargs: pytest.fail('不应启动 Unity'))
+    with TestClient(create_app(settings), headers=AUTH) as client:
+        result = job(client, client.post(f'/api/v1/{route}', json={'project_id': 'test', **options}), 'FAILED')
+        assert result['error']['code'] == 'TRANSLATE_TOOL_BATCH_UNSUPPORTED'
+
+    source.write_text(guarded_code, encoding='utf-8')
+    unity_batch.check_translate_tool(project.unity_project, action)
+
+    method = '\nstatic void TortoiseSvnCommit(List<string> paths, string comment)\n{\n'
+    svn_update = '    SvnUpdate(paths[0]);\n}\n'
+    guarded_method = method + '    if (Application.isBatchMode)\n    {\n        return;\n    }\n' + svn_update
+    protected_source = legacy_code + guarded_method
+    for code in (protected_source, f'#if UNITY_EDITOR\n{protected_source}#endif\n'):
+        source.write_text(code, encoding='utf-8')
+        unity_batch.check_translate_tool(project.unity_project, action)
+
+    for inactive in (f'/*{guarded_method}*/\n', f'\n#if false\n{guarded_method}#endif\n'):
+        source.write_text(legacy_code + method + svn_update + inactive, encoding='utf-8')
+        with pytest.raises(RunnerError) as error:
+            unity_batch.check_translate_tool(project.unity_project, action)
+        assert error.value.info.code == 'TRANSLATE_TOOL_BATCH_UNSUPPORTED'
+
+    # 即使只有一个声明，也不能采纳未启用或无法确认的条件分支中的保护。
+    for inactive in (
+        f'{legacy_code}\n#if false\n{guarded_method}#endif\n',
+        f'{legacy_code}\n#if CUSTOM_SYMBOL\n#if UNITY_EDITOR\n{guarded_method}#endif\n#endif\n',
+        f'{legacy_code}\n#if UNITY_EDITOR\n#else\n{guarded_method}#endif\n',
+        f'#undef UNITY_EDITOR\n{legacy_code}\n#if UNITY_EDITOR\n{guarded_method}#endif\n',
+    ):
+        source.write_text(inactive, encoding='utf-8')
+        with pytest.raises(RunnerError) as error:
+            unity_batch.check_translate_tool(project.unity_project, action)
+        assert error.value.info.code == 'TRANSLATE_TOOL_BATCH_UNSUPPORTED'
+
+
+def test_import_rechecks_translation_after_update_before_copying_images(tmp_path, monkeypatch):
+    settings = configuration(tmp_path)
+    project = settings.projects['test']
+    tool = project.unity_project / 'Assets/Editor/TranslateTool/TranslateTool.cs'
+    tool.parent.mkdir(parents=True)
+    tool.write_text('if (!Application.isBatchMode)\n    TortoiseSvnCommit(commitPaths, comment);', encoding='utf-8')
+    project.scripts.mkdir(parents=True)
+    write_json(project.scripts / 'config.json', {'TranslatePatterns': {
+        'Lua': {'Source': str(project.branch_local_root), 'Output': str(project.scripts)},
+    }})
+    target = project.branch_local_root / SPRITES / 'icon.png'
+    incoming = project.art_export_root / 'UI1-2/UISprite/icon.png'
+    for path, color in ((target, 'red'), (incoming, 'blue')):
+        path.parent.mkdir(parents=True)
+        Image.new('RGB', (8, 8), color).save(path)
+    original = target.read_bytes()
+
+    def update(self, path):
+        if path == project.unity_project:
+            tool.write_text('if (IsAutoSvnCommit())\n{\n    SvnCommitAllChanges(commitPaths, comment);\n}\n'
+                            'else\n{\n    TortoiseSvnCommit(commitPaths, comment);\n}', encoding='utf-8')
+
+    monkeypatch.setattr(SvnCli, 'update', update)
+    monkeypatch.setattr(SvnCli, 'status', lambda self, paths: [])
+    with TestClient(create_app(settings), headers=AUTH) as client:
+        response = client.post('/api/v1/import/apply-and-build', json={
+            'project_id': 'test', 'batch_code': 'UI1-2', 'modules': ['UISprite'], 'translate_types': ['Lua'],
+            'run_atlas_rebuild': False, 'run_bundle': False,
+        })
+        result = job(client, response, 'FAILED')
+    assert result['error']['code'] == 'TRANSLATE_TOOL_BATCH_UNSUPPORTED'
+    assert target.read_bytes() == original
+    assert not (settings.runner.data_dir / 'jobs' / response.json()['job_id'] / 'backup').exists()
 
 
 def test_injection_preserves_existing_directory_and_metadata(tmp_path):
