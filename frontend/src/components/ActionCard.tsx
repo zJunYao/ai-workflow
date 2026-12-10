@@ -1,5 +1,5 @@
 import { ArrowRight, ChevronDown, ChevronRight, FileText, GitCommitHorizontal, GitMerge, Image, Layers, ScanLine, ShieldCheck } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, AtlasCard, CommitSummaryCard, CopilotCard, CreatedBatch, MergePlanCard, PlanCard, RuleData, Workflow } from '../api/client';
 import { errorText } from './UI';
@@ -12,6 +12,8 @@ function BatchPlan({ card }: { card: PlanCard }) {
   const [workflow, setWorkflow] = useState(card.workflow_type);
   const [versions, setVersions] = useState(() => Object.fromEntries(card.modules.map((row) => [row.name, row.version_range])));
   const [person, setPerson] = useState(() => localStorage.getItem('uet.reviewer') || '');
+  const [autoPackage, setAutoPackage] = useState(true);
+  const autoPackageHint = useId();
   const [created, setCreated] = useState<CreatedBatch | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -29,7 +31,7 @@ function BatchPlan({ card }: { card: PlanCard }) {
     try {
       if (!plan) {
         plan = await api.createBatch({ project_id: card.project_id, created_by: person.trim(), workflow_type: workflow,
-          version_ranges_json: textOnly ? {} : selected });
+          version_ranges_json: textOnly ? {} : selected, auto_package: !textOnly && autoPackage });
         setCreated(plan);
       }
       await api.approve(plan.id, plan.approval_card.id, plan.created_by);
@@ -58,6 +60,9 @@ function BatchPlan({ card }: { card: PlanCard }) {
             {row.recent_logs.length ? <details><summary>最近提交 · r{row.latest_rev}</summary><ul>{row.recent_logs.map((log) => <li key={log.rev}><button type="button" className="link-button" onClick={() => setVersions({ ...versions, [row.name]: String(log.rev) })}>r{log.rev}</button> · {log.author} · {log.message}</li>)}</ul></details> :
               <small className="muted">{row.log_unavailable ? 'SVN 日志暂不可用' : '没有可用的 SVN 日志'}</small>}
           </div>)}
+          <label className="check-line"><input type="checkbox" checked={autoPackage} aria-describedby={autoPackageHint}
+            onChange={(event) => setAutoPackage(event.target.checked)} />高置信度自动剔除并直接打包外发</label>
+          <small className="muted" id={autoPackageHint}>勾选后跳过策划确认，保留疑难图和特效图，生成外发 ZIP。取消勾选可先人工审图。</small>
         </>}
       </fieldset>
       {error && <p className="notice error" role="alert">{error}</p>}
@@ -71,13 +76,14 @@ function MergePlan({ card }: { card: MergePlanCard }) {
   const [versions, setVersions] = useState(() => Object.fromEntries(card.modules.map((row) => [row.module_name, row.version_range])));
   const [person, setPerson] = useState(() => localStorage.getItem('uet.reviewer') || '');
   const [title, setTitle] = useState(card.title || '主干版本合并');
+  const [autoCommit, setAutoCommit] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   async function create() {
     if (!person.trim() || !Object.values(versions).some(Boolean) || busy) return;
     setBusy(true); setError('');
     try {
-      const batch = await api.createMerge({ project_id: card.project_id, title: title.trim(), created_by: person.trim(), auto_run: true,
+      const batch = await api.createMerge({ project_id: card.project_id, title: title.trim(), created_by: person.trim(), auto_run: true, auto_commit: autoCommit,
         modules: card.modules.filter((row) => versions[row.module_name]?.trim()).map((row) => ({ module_name: row.module_name, version_range: versions[row.module_name].trim() })) });
       localStorage.setItem('uet.reviewer', person.trim());
       navigate(`/workflows/merge/${batch.id}`);
@@ -89,6 +95,8 @@ function MergePlan({ card }: { card: MergePlanCard }) {
         <label>发起人<input required value={person} maxLength={80} onChange={(event) => setPerson(event.target.value)} /></label></div>
       <div className="merge-card-modules">{card.modules.map((row) => <label className="subpanel" key={row.module_name}><span><strong>{row.module_name}</strong> <span className="tag">{row.priority_group}</span></span>
         <input value={versions[row.module_name] || ''} maxLength={4096} onChange={(event) => setVersions({ ...versions, [row.module_name]: event.target.value })} /></label>)}</div>
+      <label className="check-line"><input type="checkbox" checked={autoCommit} disabled={busy}
+        onChange={(event) => setAutoCommit(event.target.checked)} />AI 解决可自动处理的冲突后提交 SVN（事后按优先级复核，可单独回滚有误模块）</label>
       {error && <p className="notice error" role="alert">{error}</p>}
       <div className="actions"><button className="button primary" disabled={busy || !person.trim() || !Object.values(versions).some(Boolean)} onClick={() => void create()}>{busy ? '正在创建并启动…' : '确认创建并自动执行合并'}<ArrowRight size={16} /></button></div>
     </div></section>;
@@ -157,6 +165,7 @@ function CommitSummaryBoard({ card }: { card: CommitSummaryCard }) {
               <span style={{ color: hasHits ? 'var(--accent-dark)' : 'var(--muted)', fontWeight: 700 }}>{sec.commit_count} 条</span>
               {hasHits && (isSelected ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
             </span>
+            {sec.last_merged_rev && <small className="muted" style={{ fontSize: '0.72rem' }}>已合至 r{sec.last_merged_rev}</small>}
           </button>;
         })}
       </div>

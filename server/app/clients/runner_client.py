@@ -27,14 +27,15 @@ class RunnerClient:
     def check(self, response):
         if response.is_success:
             return
-        message = ''
+        message, code = '', None
         try:
             error = response.json()['error']
             message = self.redact(f"：{error['code']} · {error['message']}")
+            code = error['code']
         except (KeyError, ValueError, TypeError):
             pass
         raise RunnerFailure(f'Runner 返回 HTTP {response.status_code}{message}',
-                            response.status_code if response.status_code in (404, 409, 422) else 502)
+                             response.status_code if response.status_code in (404, 409, 422) else 502, code=code)
 
     async def request(self, method, path, *, key=None, **kwargs):
         headers = {**self.headers, **({'Idempotency-Key': key} if key else {})}
@@ -88,13 +89,25 @@ class RunnerClient:
     async def svn_status(self, project_id, target_paths):
         return (await self.request('POST', '/api/v1/svn/status', json={
             'project_id': project_id, 'target_paths': target_paths,
-        })).json()
+        }, timeout=180)).json()
 
     async def merge_preview(self, project_id, module_rel_path, branch_rel_path, version_range):
         return (await self.request('POST', '/api/v1/svn/merge-preview', json={
             'project_id': project_id, 'module_rel_path': module_rel_path,
             'branch_rel_path': branch_rel_path, 'version_range': version_range,
         }, timeout=self.settings.timeout_seconds)).json()
+
+    async def mergeinfo_eligible(self, project_id, module_rel_path, branch_rel_path=None, *,
+                                 after_last_merged=True, since_date='', until_date='',
+                                 min_rev=None, max_rev=None, author='', limit=100, include_logs=True):
+        payload = {
+            'project_id': project_id, 'module_rel_path': module_rel_path,
+            'branch_rel_path': branch_rel_path, 'after_last_merged': after_last_merged,
+            'since_date': since_date, 'until_date': until_date,
+            'min_rev': min_rev, 'max_rev': max_rev, 'author': author,
+            'limit': limit, 'include_logs': include_logs,
+        }
+        return (await self.request('POST', '/api/v1/svn/mergeinfo-eligible', json=payload, timeout=90)).json()
 
     async def svn_revision_files(self, project_id, revision, paths):
         return (await self.request('POST', '/api/v1/svn/revision-files', json={
@@ -143,7 +156,7 @@ class RunnerClient:
     async def run_job(self, operation, payload, *, key, job_id, on_job, cursor, log):
         if operation not in {'export/images', 'translate/export', 'filter/package', 'translate/merge-excel',
                              'import/apply-and-build', 'import/revert', 'svn/commit', 'svn/merge',
-                             'svn/resolve', 'svn/merge-abort', 'svn/merge-commit'}:
+                             'svn/resolve', 'svn/merge-abort', 'svn/merge-commit', 'svn/merge-reverse'}:
             raise ValueError('不支持的 Runner 操作。')
         async with asyncio.timeout(self.settings.timeout_seconds):
             if not job_id:

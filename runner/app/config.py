@@ -50,24 +50,33 @@ def safe_absolute(path: Path) -> Path:
     return path
 
 
-def inside(root: Path, relative: str = '') -> Path:
-    root = root.resolve()
+def inside(root: Path, relative: str = '', *, verified: set[Path] | None = None,
+           resolved_root: Path | None = None) -> Path:
+    root = resolved_root if resolved_root is not None else root.resolve()
     current = root
-    for part in path_parts(relative) if relative else ():
+    parts = path_parts(relative) if relative else ()
+    last = len(parts) - 1
+    for idx, part in enumerate(parts):
         current = current / part
+        if verified is not None and idx < last and current in verified:
+            continue
         reject_link(current)
         resolved = current.resolve()
         if not resolved.is_relative_to(root) or resolved != current:
             raise RunnerError('INVALID_PATH', '路径越出白名单或包含重解析链接。')
+        if verified is not None and idx < last:
+            verified.add(current)
     return current
 
 
-def allowed_absolute(value: Path, roots: tuple[Path, ...]) -> Path:
-    for root in roots:
-        root = root.resolve()
+def allowed_absolute(value: Path, roots: tuple[Path, ...], *, verified: set[Path] | None = None,
+                     resolved_roots: tuple[Path, ...] | None = None) -> Path:
+    candidates = resolved_roots if resolved_roots is not None else tuple(root.resolve() for root in roots)
+    for root in candidates:
         if value.is_absolute() and value.is_relative_to(root):
             relative = value.relative_to(root)
-            return inside(root, '' if relative == Path('.') else relative.as_posix())
+            return inside(root, '' if relative == Path('.') else relative.as_posix(),
+                          verified=verified, resolved_root=root)
     raise RunnerError('INVALID_PATH', '绝对路径不在项目白名单目录内。')
 
 
@@ -148,7 +157,7 @@ class Defaults(Model):
     unity_exe: str
     build_target: BuildTarget = 'Win64'
     svn_timeout_seconds: float = Field(default=300, gt=0)
-    ite_timeout_seconds: float = Field(default=300, gt=0)
+    ite_timeout_seconds: float = Field(default=3600, gt=0)
     unity_timeout_seconds: float = Field(default=1800, gt=0)
 
 

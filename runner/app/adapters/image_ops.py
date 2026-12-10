@@ -261,7 +261,10 @@ def export_images(project: Project, request: ExportRequest, svn: SvnCli,
             excel = inside(stage, module.name + '.xlsx')
             drafts = {}
             if request.run_ocr and exported:
-                extract_text(ite, stage_module, excel, ite_timeout, log)
+                effective_timeout = max(ite_timeout, min(10800.0, len(exported) * 2.5 + 300.0))
+                idle_timeout = min(effective_timeout, 300.0)
+                log(f'{module.name} 开始本地 OCR（共 {len(exported)} 张 PNG，总超时 {effective_timeout:g} 秒 / 无输出超时 {idle_timeout:g} 秒）')
+                extract_text(ite, stage_module, excel, effective_timeout, log, idle_timeout=idle_timeout)
                 drafts = workbook_text(excel)
             files = []
             destination = inside(batch, module.name)
@@ -273,7 +276,7 @@ def export_images(project: Project, request: ExportRequest, svn: SvnCli,
                     raise RunnerError('EXPORT_FILE_ALREADY_CHANGED', f'拒绝覆盖已修改的图片：{relative}', 409)
                 files.append({'rel_path': relative, 'source_rel_path': original, 'width': width,
                               'height': height, 'size_bytes': staged.stat().st_size, 'md5': digest,
-                              'ocr_text': ocr_text(staged) or drafts.get(key, '')})
+                              'ocr_text': (ocr_text(staged) or drafts.get(key, '')) if request.run_ocr else ''})
             final_excel = inside(batch, module.name + '.xlsx') if excel.is_file() else None
             if final_excel and final_excel.exists():
                 raise RunnerError('EXPORT_FILE_ALREADY_CHANGED', f'拒绝覆盖现有 Excel：{final_excel.name}', 409)

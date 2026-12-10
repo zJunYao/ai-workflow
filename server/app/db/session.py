@@ -24,6 +24,16 @@ class Database:
             if connection.exec_driver_sql('PRAGMA journal_mode=WAL').scalar() != 'wal':
                 raise RuntimeError('SQLite 无法启用 WAL，请使用本地磁盘。')
         Base.metadata.create_all(self.engine)
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql('BEGIN IMMEDIATE')
+            columns = {row[1] for row in connection.exec_driver_sql('PRAGMA table_info(merge_module_runs)')}
+            for name, definition in {'rollback_rev': 'INTEGER', 'rolled_back_at': 'VARCHAR',
+                                     'rolled_back_by': "VARCHAR NOT NULL DEFAULT ''"}.items():
+                if name not in columns:
+                    connection.exec_driver_sql(f'ALTER TABLE merge_module_runs ADD COLUMN {name} {definition}')
+            batch_columns = {row[1] for row in connection.exec_driver_sql('PRAGMA table_info(release_batches)')}
+            if 'auto_package' not in batch_columns:
+                connection.exec_driver_sql('ALTER TABLE release_batches ADD COLUMN auto_package BOOLEAN NOT NULL DEFAULT 0')
         self.read = sessionmaker(self.engine, expire_on_commit=False)
 
     @contextmanager

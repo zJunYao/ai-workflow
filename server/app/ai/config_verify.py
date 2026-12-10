@@ -44,6 +44,10 @@ async def verify_xlsdata_config(project_id, *, svn_status, svn_log, llm, clean, 
         raise RunnerFailure('Runner 返回无效的 SVN 状态，未生成核验报告。') from exc
 
     scope = normalized_path(branch_config_path) + '/'
+    blockers = sorted({row['path'] for row in rows if (normalized_path(row['path']).startswith(scope)
+                       or normalized_path(row['path']) == scope.rstrip('/'))
+                       and (row['status'] in {'C', '!', '~'} or row.get('tree_conflicted')
+                            or row.get('properties') == 'conflicted')}, key=normalized_path)
     files = sorted({row['path'] for row in rows if not row.get('is_dir') and row['status'].strip()
                     and normalized_path(row['path']).startswith(scope)
                     and row['path'].casefold().endswith('.lua')}, key=normalized_path)
@@ -54,7 +58,11 @@ async def verify_xlsdata_config(project_id, *, svn_status, svn_log, llm, clean, 
     report = {'verified_at': now(), 'config_path': branch_config_path,
               'status': 'WARNING' if unexpected else 'PASSED',
               'optimized_files': optimized, 'unexpected_files': unexpected,
-              'suspected_missing_revisions': [], 'advice': '', 'log_warnings': []}
+               'suspected_missing_revisions': [], 'advice': '', 'log_warnings': [], 'blocking_paths': blockers}
+    if blockers:
+        report.update(status='BLOCKER', summary=f'Lua 配置目录内有 {len(blockers)} 项 SVN 冲突、缺失或阻挡。',
+                      advice='请检查列出的 SVN 工作副本路径，处理后重新核验。')
+        return report
     if not unexpected:
         report['summary'] = (f'核验通过：仅发现 {len(optimized)} 个 config_*_optimized_*.lua 文件变动。' if optimized
                              else '未发现待提交的 Lua 配置变动；此次检查无法确认配置是否已重生成。')

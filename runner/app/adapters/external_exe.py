@@ -40,7 +40,8 @@ def stop_tree(process: subprocess.Popen) -> None:
 def run_process(exe: str, args: list[str], timeout: float, log: Log, *, tool: str,
                 cwd: Path | None = None, log_file: Path | None = None,
                 check: bool = True, echo_output: bool = True,
-                env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
+                env: Mapping[str, str] | None = None,
+                idle_timeout: float | None = None) -> tuple[int, str, str]:
     command = executable(exe)
     if not command:
         raise RunnerError(f'{tool}_UNAVAILABLE', f'找不到 {tool} 可执行文件。', 503)
@@ -79,7 +80,9 @@ def run_process(exe: str, args: list[str], timeout: float, log: Log, *, tool: st
     for index, pipe in enumerate((process.stdout, process.stderr)):
         threading.Thread(target=read_pipe, args=(index, pipe), daemon=True).start()
 
-    deadline = time.monotonic() + timeout
+    now_mono = time.monotonic()
+    deadline = now_mono + timeout
+    last_activity = now_mono
     offset = 0
     decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
     remainder = ''
@@ -101,17 +104,26 @@ def run_process(exe: str, args: list[str], timeout: float, log: Log, *, tool: st
 
     try:
         while ended < 2 or process.poll() is None:
-            remaining = deadline - time.monotonic()
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
             if remaining <= 0:
                 raise RunnerError(f'{tool}_TIMEOUT', f'{tool} 超时（{timeout:g} 秒）。', 504)
+            if idle_timeout is not None:
+                idle_remaining = idle_timeout - (now_mono - last_activity)
+                if idle_remaining <= 0:
+                    raise RunnerError(f'{tool}_TIMEOUT', f'{tool} 连续 {idle_timeout:g} 秒无输出，疑似卡死。', 504)
+                wait_slice = min(remaining, idle_remaining, 0.2)
+            else:
+                wait_slice = min(remaining, 0.2)
             try:
-                index, line = messages.get(timeout=min(remaining, 0.2))
+                index, line = messages.get(timeout=wait_slice)
             except queue.Empty:
                 tail()
                 continue
             if line is None:
                 ended += 1
             else:
+                last_activity = time.monotonic()
                 buffers[index].append(line)
                 if echo_output or index == 1:
                     log(f'[{tool}] {decode_output(line).rstrip()}')
@@ -126,14 +138,20 @@ def run_process(exe: str, args: list[str], timeout: float, log: Log, *, tool: st
         stopping.set()
     stdout, stderr = (decode_output(b''.join(lines)) for lines in buffers)
     if check and process.returncode:
-        raise RunnerError(f'{tool}_FAILED', f'{tool} 退出码：{process.returncode}。',
-                          502, {'output': (stderr or stdout)[-4000:]})
+        raw_out = (stderr or stdout).strip()
+        err_lines = [line.strip() for line in raw_out.splitlines() if line.strip()][:3]
+        detail_msg = ' | '.join(err_lines)[:360]
+        suffix = f'（{detail_msg}）' if detail_msg else ''
+        raise RunnerError(f'{tool}_FAILED', f'{tool} 退出码：{process.returncode}{suffix}。',
+                          502, {'output': raw_out[-4000:]})
     log(f'[{tool}] 退出码：{process.returncode}')
     return process.returncode, stdout, stderr
 
 
-def extract_text(exe: str, source: Path, output: Path, timeout: float, log: Log) -> None:
+def extract_text(exe: str, source: Path, output: Path, timeout: float, log: Log, *,
+                 idle_timeout: float | None = None) -> None:
     run_process(exe, ['--source-directory', str(source), '--output-file', str(output)], timeout, log,
-                tool='ITE', cwd=Path(executable(exe)).parent if executable(exe) else None)
+                tool='ITE', cwd=Path(executable(exe)).parent if executable(exe) else None,
+                idle_timeout=idle_timeout)
     if not output.is_file():
         raise RunnerError('ITE_OUTPUT_MISSING', 'ImageTextExtractor 未生成 Excel。', 502)

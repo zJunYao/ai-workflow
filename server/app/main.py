@@ -67,17 +67,28 @@ def create_app(settings=None, *, settings_path=None, runner_transport=None, llm_
                         'editor/x3d_project/Assets/Particle_Project/_Resource/Effect/Texture',
                         'trunk/config/3dclient/Assets/_Resource/UI/UIAtlas',
                         'trunk/config/3dclient/Assets/_Resource/UI/UIPrefab',
+                        'trunk/config/3dclient/Assets/_Resource/UI/DynamicFont',
+                        'trunk/config/3dclient/Assets/_Resource/UI/StaticFont',
+                        'trunk/config/3dclient/Assets/_Resource/UI/UIFont',
+                        'trunk/config/3dclient/Assets/_Resource/components',
+                        'trunk/config/3dclient/Assets/_Resource/map',
+                        'trunk/config/3dclient/Assets/_Resource/Shader',
+                        'trunk/config/3dclient/Assets/_Resource/sound',
+                        'trunk/src/mobileclient',
                         'trunk/src/mobile/3dscripts/lua_source',
+                        'editor/x3d_project',
                         'trunk/config/xlsdata',
                         'trunk/config/server',
                         'trunk/src/server/server',
+                        'trunk/src/webtool',
+                        'trunk/src/tools',
                     ]
-                    default_desc = '首页全项目检索技能：按功能或关键词全面检索主干 UI 图片/图集/Prefab、Lua、XlsData 与 Server 后台提交，分段统计各模块条数并生成完整的「版本合并 + 图片翻译」工作流计划卡。'
+                    default_desc = '首页全项目检索技能：全面检索主干 20 个核心模块（UI 图片/图集/Prefab/字体、客户端资源/Shader/音效/Mobileclient、Lua、美术工程、XlsData、服务端与工具），分段统计各模块待合并条数并生成完整的「版本合并 + 图片翻译」工作流计划卡。'
                     default_instructions = (
-                        '按用户提问的功能或关键词，全面汇总主干检索到的相关 SVN 提交记录：\n'
-                        '1. 简洁总结各模块命中情况（例如 UISprite、UIAtlas、UITexture、UIPrefab、Lua、XlsData、后台配置、后台脚本各多少条，无需重复罗列已在分段统计卡片中展示的冗长明细）；\n'
-                        '2. 明确指出本次功能涉及的完整合并优先级顺序（P1-A UI 资源 → P1-B 前端 Lua → P2 XlsData 与服务端），并提醒 UIAtlas/UISprite 冲突需重建图集、XlsData 合并后需做配置核验；\n'
-                        '3. 引导用户按「① 确认下方版本合并确认卡完成分模块合并与提交 → ② 确认图片翻译计划卡完成图片导出、AI 审图与回导打包」依次推进。'
+                        '按用户提问的目标或关键词，全面汇总主干检索到的相关 SVN 提交记录：\n'
+                        '1. 简洁总结各模块命中情况（无需重复罗列已在分段统计卡片中展示的冗长明细）；\n'
+                        '2. 明确指出本次涉及的完整合并优先级顺序（P1-A UI 与字体 → P1-B 客户端资源/Mobileclient/Lua/美术工程 → P2 XlsData 与服务端 → P3 WebTool/Tools），并提醒 UIAtlas/UISprite 冲突需重建图集、XlsData 合并后需做配置核验；\n'
+                        '3. 引导用户按「① 确认下方版本合并确认卡完成全自动分模块合并与提交 → ② 确认图片翻译计划卡完成图片导出、AI 审图与回导打包」依次推进。'
                     )
                     exists = session.scalar(select(AISkill).where(
                         AISkill.project_id == '_global', AISkill.name == default_skill_name))
@@ -102,8 +113,9 @@ def create_app(settings=None, *, settings_path=None, runner_transport=None, llm_
                             allow_plan_card=True,
                             enabled=True,
                         ))
-                    elif len(exists.target_dirs_json or []) == 5 and 'trunk/config/xlsdata' not in (exists.target_dirs_json or []):
-                        # 自动把旧版 5 目录一期内置技能平滑升级为 9 目录完整二期版本。
+                    elif (len(exists.target_dirs_json or []) in {5, 9}
+                          and 'trunk/config/3dclient/Assets/_Resource/Shader' not in (exists.target_dirs_json or [])):
+                        # 自动把旧版 5/9 目录内置技能平滑升级为 20 目录全模块版本。
                         exists.target_dirs_json = default_dirs
                         exists.description = default_desc
                         exists.instructions = default_instructions

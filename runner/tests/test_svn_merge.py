@@ -104,6 +104,70 @@ def scope(**fields):
     return {'module_rel_path': MODULE, 'branch_rel_path': TARGET, **fields}
 
 
+@pytest.mark.parametrize('later_conflict', [False, True])
+def test_reverse_merge_preserves_conflicts_or_commits_exactly(repo, later_conflict):
+    repo.write(repo.trunk / MAIN, '主干合并行\n')
+    repo.write(repo.trunk / '新增.txt', '新增\n')
+    repo.svn('add', '--', peg(repo.trunk / '新增.txt'))
+    repo.svn('delete', '--', peg(repo.trunk / '删除.txt'))
+    trunk_rev = repo.commit(repo.trunk, '主干修改、增加与删除')
+    with TestClient(create_app(repo.settings), headers=AUTH) as client:
+        merged = wait_job(client, post(client, 'merge', **scope(version_range=str(trunk_rev))))['result']
+        paths = [item['path'] for item in merged['changed_files'] if not item['is_dir']]
+        revision = wait_job(client, post(client, 'merge-commit', paths=paths,
+                                        mergeinfo_dirs=merged['mergeinfo_dirs'], message='合并提交'))['result']['revision']
+        request = scope(revision=revision, message='撤销合并')
+        if later_conflict:
+            repo.write(repo.branch / MAIN, '后续修改同一行\n')
+            head = repo.commit(repo.branch, '后续修改')
+        else:
+            head = revision
+            unaffected = repo.branch / '另一个.txt'
+            repo.write(unaffected, '已有本地改动\n')
+            rejected = post(client, 'merge-reverse', **request)
+            assert rejected.status_code == 409 and rejected.json()['error']['code'] == 'DIRTY_WORKING_COPY'
+            # mergeinfo 与模块内改动重叠，显式允许脏工作区也不能连带提交。
+            rejected = wait_job(client, post(client, 'merge-reverse', **request, allow_dirty_workspace=True), 'FAILED')
+            assert rejected['error']['code'] == 'DIRTY_WORKING_COPY'
+            repo.svn('revert', '--', peg(unaffected))
+            repo.write(repo.branch / '未跟踪.txt', '保留\n')
+
+        task = wait_job(client, post(client, 'merge-reverse', key='reverse-once', **request))
+        result = task['result']
+        assert post(client, 'merge-reverse', key='reverse-once', **request).json()['job_id'] == task['job_id']
+        assert post(client, 'merge-reverse', key='reverse-once', **{**request, 'revision': trunk_rev}).status_code == 409
+        if later_conflict:
+            assert not result['rolled_back'] and result['has_conflicts'] and result['rollback_revision'] is None
+            assert any(c['path'] == f'{TARGET}/{MAIN}' and c['kind'] == 'text' for c in result['conflicts'])
+            assert '<<<<<<<' in (repo.branch / MAIN).read_text(encoding='utf-8')
+            assert repo.head() == head
+        else:
+            assert result['rolled_back'] and not result['has_conflicts'] and result['rollback_revision'] == head + 1
+            assert (repo.branch / MAIN).read_text(encoding='utf-8') == '原始行\n'
+            assert (repo.branch / '删除.txt').read_text(encoding='utf-8') == '原始行\n'
+            assert not (repo.branch / '新增.txt').exists()
+            assert (repo.branch / '未跟踪.txt').read_text(encoding='utf-8') == '保留\n'
+            log = ET.fromstring(repo.svn('log', '-v', '--xml', '-r', str(head + 1), repo.url))
+            assert {node.text for node in log.findall('.//paths/path')} == {f'/branch/{p}' for p in [TARGET, *paths]}
+
+
+@pytest.mark.parametrize('manually_undone', [False, True])
+def test_reverse_merge_without_changes(repo, manually_undone):
+    if manually_undone:
+        repo.write(repo.branch / MAIN, '分支改动\n')
+        revision = repo.commit(repo.branch, '分支修改')
+        repo.write(repo.branch / MAIN, '原始行\n')
+        head = repo.commit(repo.branch, '人工撤销分支改动')
+    else:
+        repo.write(repo.trunk / MAIN, '只有主干变更\n')
+        head = revision = repo.commit(repo.trunk, '仅更新主干')
+    with TestClient(create_app(repo.settings), headers=AUTH) as client:
+        result = wait_job(client, post(client, 'merge-reverse', **scope(revision=revision, message='无分支变更')))['result']
+        assert result == {'rolled_back': True, 'has_conflicts': False, 'conflicts': [], 'rollback_revision': None,
+                          'already_clean': True, 'changed_files': []}
+        assert repo.head() == head
+
+
 def test_preview_and_precise_merge_commit(repo):
     repo.write(repo.trunk / MAIN, '主干修改\n')
     first = repo.commit(repo.trunk, '更新中文 @ 文件')
@@ -206,6 +270,31 @@ def test_conflict_resolve_both_strategies_and_rebuild(repo, monkeypatch):
         receipt = wait_job(client, post(client, 'merge-commit', mergeinfo_dirs=[TARGET], paths=[f'{TARGET}/{MAIN}'],
                                         message='提交冲突处理后的合并'))['result']
         assert receipt['revision'] == rev + 1 and repo.status() == []
+
+
+def test_binary_mime_conflict_refuses_fused_text(repo):
+    repo.svn('propset', 'svn:mime-type', 'application/octet-stream', peg(repo.branch / MAIN))
+    repo.write(repo.branch / MAIN, '没有空字符的分支二进制数据\n')
+    repo.commit(repo.branch, '修改分支文件并标记为二进制')
+    repo.svn('propset', 'svn:mime-type', 'application/octet-stream', peg(repo.trunk / MAIN))
+    repo.write(repo.trunk / MAIN, '没有空字符的主干二进制数据\n')
+    rev = repo.commit(repo.trunk, '修改主干文件并标记为二进制')
+    with TestClient(create_app(repo.settings), headers=AUTH) as client:
+        result = wait_job(client, post(client, 'merge', **scope(version_range=str(rev))))['result']
+        item, = result['conflicts']
+        assert item['kind'] == 'text' and item['is_binary'] and item['conflict_snippet'] is None
+        before = (repo.branch / MAIN).read_bytes()
+        path = item['path']
+        rejected = wait_job(client, post(client, 'resolve', **scope(resolutions=[{
+            'path': path, 'accept': 'working', 'merged_content': '不能覆盖二进制文件',
+        }])), 'FAILED')
+        assert rejected['error']['code'] == 'INVALID_MERGED_CONTENT'
+        assert (repo.branch / MAIN).read_bytes() == before and repo.head() == rev
+        resolved = wait_job(client, post(client, 'resolve', **scope(resolutions=[{
+            'path': path, 'accept': 'theirs-full',
+        }])))['result']
+        assert resolved['remaining_conflicts'] == []
+        assert (repo.branch / MAIN).read_bytes() == (repo.trunk / MAIN).read_bytes()
 
 
 def test_dirty_working_copy_and_abort(repo):

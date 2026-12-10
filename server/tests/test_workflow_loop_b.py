@@ -57,7 +57,7 @@ class ReturnServices(FakeServices):
                     continue
                 path = self.workspace.art_root / code / module / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(self.image)
+                path.write_bytes(self.picture_bytes(relative))
 
     def write_excel(self, rows):
         book = Workbook()

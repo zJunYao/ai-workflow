@@ -98,7 +98,7 @@ async def return_ready(batch_id: str, body: ReturnReady, request: Request):
         package = latest(session, batch_id, 'S4')
         if not package or package.status != 'SUCCEEDED':
             conflict('未找到已完成的 S4 外发清单。')
-        if batch.workflow_type == 'TEXT_ONLY' and not body.text_excel_path:
+        if (batch.workflow_type == 'TEXT_ONLY' or package.input_payload.get('no_images')) and not body.text_excel_path:
             raise HTTPException(422, '纯文本批次须提供回传的 game.xlsx。')
         options = body.model_dump()
         if body.run_vlm_qa is None:

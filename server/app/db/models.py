@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, UniqueConstraint
+from sqlalchemy import JSON, ForeignKey, UniqueConstraint, false
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -42,6 +42,7 @@ class Batch(Base):
     batch_code: Mapped[str]
     version_ranges_json: Mapped[dict] = mapped_column(JSON)
     workflow_type: Mapped[str]
+    auto_package: Mapped[bool] = mapped_column(default=False, server_default=false())
     status: Mapped[str]
     current_stage: Mapped[str]
     created_by: Mapped[str]
@@ -95,6 +96,19 @@ class Asset(Base):
     reviewed_at: Mapped[str | None]
     # M1 筛图可能已删除文件；发出请求前保守标记，以便处理网络超时和部分成功。
     may_be_removed: Mapped[bool] = mapped_column(default=False)
+
+
+class VLMTriageCache(Base):
+    __tablename__ = 'vlm_triage_cache'
+    src_md5: Mapped[str] = mapped_column(primary_key=True)
+    model_name: Mapped[str] = mapped_column(primary_key=True)
+    ai_category: Mapped[str]
+    ai_confidence: Mapped[float]
+    ai_text: Mapped[str]
+    ai_highlight_hint: Mapped[str]
+    is_effect_risk: Mapped[bool]
+    ai_reason: Mapped[str]
+    updated_at: Mapped[str] = mapped_column(default=now)
 
 
 class QAIssue(Base):
@@ -171,6 +185,9 @@ class MergeModuleRun(Base):
     resolve_result_json: Mapped[dict | None] = mapped_column(JSON)
     commit_rev: Mapped[int | None]
     commit_message: Mapped[str | None]
+    rollback_rev: Mapped[int | None] = mapped_column(default=None)
+    rolled_back_at: Mapped[str | None] = mapped_column(default=None)
+    rolled_back_by: Mapped[str] = mapped_column(default='', server_default='')
     runner_job_id: Mapped[str | None]
     operation_json: Mapped[dict | None] = mapped_column(JSON)
     workspace_owned: Mapped[bool] = mapped_column(default=False)

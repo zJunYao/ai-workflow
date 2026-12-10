@@ -58,7 +58,7 @@ class SkillData(Model):
     description: str = Field(default='', max_length=1000)
     trigger_keywords_json: list[Keyword] = Field(default_factory=list, max_length=30)
     repo_side: Literal['trunk', 'branch', 'both'] = 'trunk'
-    target_dirs_json: list[RelativeFile] = Field(min_length=1, max_length=20)
+    target_dirs_json: list[RelativeFile] = Field(min_length=1, max_length=30)
     retrieval_mode: Literal['svn_log_verbose', 'dir_scan', 'both'] = 'svn_log_verbose'
     retrieval_config_json: RetrievalConfig = Field(default_factory=RetrievalConfig)
     instructions: str = Field(default='', max_length=4000)

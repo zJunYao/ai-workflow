@@ -91,9 +91,40 @@ async def serve(web, runner):
             raise RuntimeError('Web 或 Runner 异常退出，请检查终端日志。')
 
 
+def _load_env_file(path: Path):
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding='utf-8-sig', errors='replace').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def _normalize_windows_env():
+    _load_env_file(ROOT / '.env.local')
+    # 清理可能由终端注入的代理变量，避免干扰内网 SVN 与大模型连接。
+    for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
+        os.environ.pop(key, None)
+    if os.name == 'nt':
+        # 确保 svn.exe 能正常读取当前 Windows 用户的 %APPDATA%\Subversion\auth 缓存凭据。
+        profile = str(Path.home())
+        real_appdata = Path(profile) / 'AppData' / 'Roaming'
+        cur_appdata = Path(os.environ['APPDATA']) if os.environ.get('APPDATA') else None
+        if not cur_appdata or not (cur_appdata / 'Subversion' / 'auth').is_dir():
+            if (real_appdata / 'Subversion' / 'auth').is_dir():
+                os.environ['USERPROFILE'] = profile
+                os.environ['APPDATA'] = str(real_appdata)
+
+
 if __name__ == '__main__':
-    # 保留 Uvicorn 的启动异常，方便在 OpenChamber 终端定位问题。
+    # 保留 Uvicorn 的启动异常，方便在终端定位问题。
     import logging
 
+    _normalize_windows_env()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
     asyncio.run(serve(*load_apps()))

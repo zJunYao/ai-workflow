@@ -9,9 +9,9 @@ from sqlalchemy import select
 from server.app.db.models import StageRun
 
 
-def create(client, versions=None, workflow='ART_ONLY'):
+def create(client, versions=None, workflow='ART_ONLY', **extra):
     response = client.post('/api/batches', json={'project_id': 'f8tw', 'workflow_type': workflow,
-        'created_by': '测试员', 'version_ranges_json': versions if versions is not None else {'UISprite': '100'}})
+        'created_by': '测试员', 'version_ranges_json': versions if versions is not None else {'UISprite': '100'}, **extra})
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -60,7 +60,10 @@ def test_loop_a_approvals_sse_and_reruns(client, fake):
     assert fake.calls[0][2] == start.json()['stage_run_id']
     assert fake.calls[1][0] == '/api/v1/translate/export' and fake.calls[0][2] != fake.calls[1][2]
     title = next(row for row in assets(client, url, 'NEED_TRANSLATE')['items'] if row['rel_path'] == 'shop/title.png')
-    assert title['src_md5'] and title['ocr_text'] == 'OCR 活动' and title['ai_text'] == '活动标题'
+    assert fake.calls[0][1]['run_ocr'] is False
+    assert title['src_md5'] and title['ocr_text'] == '' and title['ai_text'] == '活动标题'
+    assert title['human_decision'] == 'KEEP' and title['human_final_text'] == '活动标题'
+    assert title['reviewer'] == 'AI自动初筛' and title['reviewed_at']
     unknown = assets(client, url, 'UNCERTAIN')['items']
     assert {row['ai_category'] for row in unknown} == {'UNCERTAIN', 'EFFECT_NEED_FOLLOWUP'}
     assert next(row for row in unknown if not row['is_effect_risk'])['ai_reason'] == 'VLM解析失败，请人工确认'
@@ -75,7 +78,8 @@ def test_loop_a_approvals_sse_and_reruns(client, fake):
     assert len([entry for entry, _ in fake.vlm_requests if entry['path'] == title['rel_path']]) == 1
     assert next(row for row in assets(client, url, 'NEED_TRANSLATE')['items'] if row['id'] == title['id'])['human_final_text'] == '最终标题'
     logo = assets(client, url, 'NO_TEXT_DROP')['items'][0]
-    assert client.post(url + '/assets/adopt', json={'reviewer': '策划', 'bucket': 'NO_TEXT_DROP'}).json() == {'updated': 1}
+    assert logo['human_decision'] == 'DROP' and logo['reviewer'] == 'AI自动初筛'
+    assert client.post(url + '/assets/adopt', json={'reviewer': '策划', 'bucket': 'NO_TEXT_DROP'}).json() == {'updated': 0}
     assert approve(client, s3).status_code == 409
     assert approve(client, rerun).status_code == 409
     assert approve(client, rerun, confirm_pending=True).status_code == 202

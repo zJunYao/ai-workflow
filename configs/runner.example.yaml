@@ -11,7 +11,7 @@ runner:
     unity_exe: Unity.exe
     build_target: Win64
     svn_timeout_seconds: 300
-    ite_timeout_seconds: 300
+    ite_timeout_seconds: 3600
     unity_timeout_seconds: 1800
 
 # 以下均为虚构示例。部署时替换为各自的工作副本和美术目录，并同步 Server 配置。

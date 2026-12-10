@@ -332,6 +332,14 @@ def create_app(settings: Settings | None = None, *, settings_path=None) -> FastA
 
         return submit(body, 'svn/commit', key, [item.branch_local_root], commit)
 
+    @api.post('/svn/mergeinfo-eligible', tags=['SVN'],
+              summary='只读查询主干尚未合并到分支的真实修订号与日志')
+    async def svn_mergeinfo_eligible(body: s.MergeinfoEligibleRequest):
+        item = project(body.project_id)
+        trunk, branch = w.merge_source(item, body), w.merge_target(item, body)
+        async with app.state.locks.hold(trunk, branch):
+            return await run_in_threadpool(w.mergeinfo_eligible, svn(), item, body)
+
     @api.post('/svn/merge-preview', tags=['SVN'], response_model=s.MergePreviewResult,
               summary='无写入预演主干到分支的 SVN 合并')
     async def svn_merge_preview(body: s.MergePreviewRequest):
@@ -380,6 +388,26 @@ def create_app(settings: Settings | None = None, *, settings_path=None) -> FastA
         item = project(body.project_id)
         return submit(body, 'svn/merge-commit', key, [item.branch_local_root],
                       lambda ctx: w.merge_commit(item, body, svn(ctx.log), ctx.directory))
+
+    @api.post('/svn/merge-reverse', tags=['SVN'], status_code=202, response_model=s.Accepted,
+              summary='反向合并已提交修订，无冲突时精准提交回滚',
+              responses={409: {'model': s.ErrorResponse, 'description': '工作副本不干净或幂等键参数不一致。'}})
+    async def svn_merge_reverse(body: s.MergeReverseRequest, key: str | None = JobKey(None)):
+        item = project(body.project_id)
+        root = item.branch_local_root
+        jobs = app.state.jobs
+        operation = 'svn/merge-reverse'
+        fingerprint = body.model_dump_json()
+        replay = jobs.replay(body.project_id, operation, fingerprint, key)
+        if replay is not None:
+            return replay
+        async with app.state.locks.hold(root):
+            replay = jobs.replay(body.project_id, operation, fingerprint, key)
+            if replay is not None:
+                return replay
+            target = w.merge_target(item, body)
+            await run_in_threadpool(w.check_merge_status, svn(), root, target, body.allow_dirty_workspace)
+            return submit(body, operation, key, [root], lambda ctx: w.merge_reverse(svn(ctx.log), item, body, ctx))
 
     @api.get('/files/preview', tags=['图片'], summary='预览批次 PNG', response_class=Response,
              responses={200: {'content': {'image/png': {}}}})

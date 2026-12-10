@@ -10,7 +10,7 @@ from .test_workflow_loop_a import approve, assets, create, wait
 
 def test_project_crud_svn_health_and_database(client):
     expected = {'projects', 'release_batches', 'stage_runs', 'asset_items', 'qa_issues', 'approval_cards',
-                'project_rules', 'ai_skills', 'merge_batches', 'merge_module_runs', 'channel_ledger'}
+                'project_rules', 'ai_skills', 'merge_batches', 'merge_module_runs', 'channel_ledger', 'vlm_triage_cache'}
     engine = client.app.state.db.engine
     assert set(inspect(engine).get_table_names()) == expected
     with engine.connect() as conn:
@@ -45,7 +45,7 @@ def test_approval_review_preview_rules_and_scope(client, fake):
     other = create(client, {'UISprite': '101'})
     asset_url = url + '/assets/' + item['id']
     preview = client.get(asset_url + '/preview?thumb=true')
-    assert preview.status_code == 200 and preview.content == fake.image
+    assert preview.status_code == 200 and preview.content == fake.picture_bytes(item['rel_path'])
     assert preview.headers['content-type'] == 'image/png'
     assert 'X-Runner-Token' not in preview.headers and fake.token.encode() not in preview.content
     assert fake.preview_queries[-1] == {'project_id': 'f8tw', 'batch_code': 'UI100-100', 'module': 'UISprite',

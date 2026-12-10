@@ -232,6 +232,17 @@ class MergePreviewRequest(MergeTargetRequest):
                              AfterValidator(valid_range)]
 
 
+class MergeinfoEligibleRequest(MergeTargetRequest):
+    after_last_merged: bool = Field(default=True, description='仅保留高于分支已合并最高修订号的未合并提交。')
+    since_date: str = Field(default='', max_length=20, description='可选起始日期 YYYY-MM-DD（含）。')
+    until_date: str = Field(default='', max_length=20, description='可选截止日期 YYYY-MM-DD（含）。')
+    min_rev: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    max_rev: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    author: str = Field(default='', max_length=100)
+    limit: int = Field(default=100, ge=1, le=200)
+    include_logs: bool = True
+
+
 class MergeRequest(MergePreviewRequest):
     allow_dirty_workspace: bool = Field(default=False, description='允许已有本地改动；已有冲突仍会拦截。')
 
@@ -256,6 +267,8 @@ class MergePreviewResult(Model):
 class ConflictResolution(Model):
     path: RelPath = Field(description='相对分支根目录的冲突路径，必须位于目标模块内。')
     accept: Literal['mine-full', 'theirs-full', 'working', 'mine-conflict', 'theirs-conflict']
+    merged_content: str | None = Field(default=None, max_length=4_000_000,
+                                       description='可选：AI 融合后的完整文本内容，仅当 accept=working 时写入后解除文本冲突。')
 
 
 class ResolveRequest(MergeTargetRequest):
@@ -269,10 +282,17 @@ class MergeAbortRequest(MergeTargetRequest):
     remove_unversioned: bool = Field(default=True, description='清理明确由合并或冲突产生的未纳管残留。')
 
 
+class MergeReverseRequest(MergeTargetRequest):
+    revision: int = Field(ge=1, le=2_147_483_647)
+    message: str = Field(min_length=1, max_length=10000, pattern=r'\S')
+    allow_dirty_workspace: bool = False
+
+
 class MergeCommitRequest(ProjectRequest):
     mergeinfo_dirs: list[RelPath] = Field(description='相对分支根目录、仅有 svn:mergeinfo 属性变更的审批目录。')
     paths: list[RelPath] = Field(description='相对分支根目录、逐一明确审批的文件。')
     message: str = Field(min_length=1, max_length=10000)
+    strict_scope: RelPath | None = Field(default=None, description='自动提交专用：模块内所有受控改动必须与提交清单完全一致。')
 
     @model_validator(mode='after')
     def require_targets(self):

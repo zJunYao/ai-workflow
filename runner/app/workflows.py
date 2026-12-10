@@ -2,6 +2,7 @@ import os
 import shutil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import unquote
 
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
@@ -9,7 +10,7 @@ from zipfile import BadZipFile
 
 from .adapters import image_ops, unity_batch
 from .adapters.external_exe import decode_output
-from .adapters.svn_cli import SvnCli, conflict_kinds, merge_output_entries
+from .adapters.svn_cli import SvnCli, conflict_kinds, merge_output_entries, parse_diff
 from .config import Project, Settings, allowed_absolute, inside, read_json, write_json
 from .job_manager import JobContext, JobManager
 from .schemas import ExpectedItem, RunnerError, StatusEntry, revision_ranges
@@ -123,9 +124,11 @@ def relative(root: Path, path: Path) -> str:
 
 
 def status_map(svn: SvnCli, root: Path, paths: list[Path]) -> dict:
+    resolved_roots = (root.resolve(),)
+    verified: set[Path] = set()
     result = {}
     for entry in svn.status(paths):
-        target = allowed_absolute(Path(entry.path), (root,))
+        target = allowed_absolute(Path(entry.path), (root,), verified=verified, resolved_roots=resolved_roots)
         result[relative(root, target)] = entry
     return result
 
@@ -142,6 +145,94 @@ def merge_source(project: Project, request) -> Path:
     if not trunk.is_dir():
         raise RunnerError('MERGE_TARGET_NOT_FOUND', '主干合并目录不存在。', 404)
     return trunk
+
+
+def _commit_local_date(iso_text: str) -> str:
+    if not iso_text:
+        return ''
+    try:
+        from datetime import datetime, timedelta, timezone
+        dt = datetime.fromisoformat(iso_text.replace('Z', '+00:00'))
+        return dt.astimezone(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
+    except ValueError:
+        return iso_text[:10]
+
+
+def compute_sync_watermark(merged_revs: list[int], eligible_revs: list[int], min_run: int = 4) -> int | None:
+    """计算连续合并水位线：跳过末尾零星临时点合（cherry-pick），定位最后一次连续批量合并的最高修订号。"""
+    if not merged_revs:
+        return None
+    timeline = sorted([(r, 'M') for r in merged_revs] + [(r, 'E') for r in eligible_revs])
+    run = 0
+    watermark = None
+    for rev, kind in timeline:
+        if kind == 'M':
+            run += 1
+            if run >= min_run:
+                watermark = rev
+        else:
+            run = 0
+    return watermark
+
+
+def mergeinfo_eligible(svn: SvnCli, project: Project, request) -> dict:
+    trunk, branch = merge_source(project, request), merge_target(project, request)
+    source_url = svn.url(trunk)
+    target_url = svn.url(branch)
+    merged_revs = svn.mergeinfo_revs(source_url, branch, kind='merged')
+    eligible_revs = svn.mergeinfo_revs(source_url, branch, kind='eligible')
+    highest_merged_rev = merged_revs[-1] if merged_revs else None
+    watermark_rev = compute_sync_watermark(merged_revs, eligible_revs)
+    cherry_picked_revs = [r for r in merged_revs if watermark_rev is not None and r > watermark_rev]
+
+    filtered = list(eligible_revs)
+    earlier_skipped_count = 0
+    if request.after_last_merged and watermark_rev is not None:
+        earlier_skipped_count = sum(1 for r in filtered if r < watermark_rev)
+        filtered = [r for r in filtered if r > watermark_rev]
+    if request.min_rev is not None:
+        filtered = [r for r in filtered if r >= request.min_rev]
+    if request.max_rev is not None:
+        filtered = [r for r in filtered if r <= request.max_rev]
+
+    gap_revs = [r for r in filtered if highest_merged_rev is not None and r < highest_merged_rev]
+    total_eligible_count = len(filtered)
+    commits = []
+    matched_revs = list(filtered)
+    if request.include_logs and filtered:
+        window = filtered[-request.limit:]
+        window_set = set(window)
+        raw_logs = svn.log_range(trunk, window[0], window[-1], limit=max(len(window) + 60, 200), verbose=True)
+        since_d = request.since_date.strip()
+        until_d = request.until_date.strip()
+        author_q = request.author.strip().casefold()
+        for entry in raw_logs:
+            if entry.rev not in window_set:
+                continue
+            local_d = _commit_local_date(entry.date)
+            if since_d and local_d and local_d < since_d:
+                continue
+            if until_d and local_d and local_d > until_d:
+                continue
+            if author_q and author_q not in (entry.author or '').casefold():
+                continue
+            commits.append(entry.model_dump())
+        commits.sort(key=lambda row: -row['rev'])
+        matched_revs = sorted(row['rev'] for row in commits)
+
+    return {
+        'source_url': source_url,
+        'target_url': target_url,
+        'last_merged_rev': watermark_rev if watermark_rev is not None else highest_merged_rev,
+        'highest_merged_rev': highest_merged_rev,
+        'watermark_rev': watermark_rev,
+        'cherry_picked_revs': cherry_picked_revs,
+        'gap_revs_count': len(gap_revs),
+        'earlier_skipped_count': earlier_skipped_count,
+        'total_eligible_count': total_eligible_count,
+        'matched_revs': matched_revs,
+        'commits': commits,
+    }
 
 
 def merge_preview(svn: SvnCli, project: Project, request) -> dict:
@@ -204,17 +295,26 @@ def check_merge_status(svn: SvnCli, root: Path, target: Path, allow_dirty: bool)
 
 
 def merge_status(svn: SvnCli, branch: Path) -> dict[Path, StatusEntry]:
-    return {allowed_absolute(Path(entry.path), (branch,)): entry for entry in svn.status([branch])}
+    resolved_roots = (branch.resolve(),)
+    verified: set[Path] = set()
+    return {allowed_absolute(Path(entry.path), (branch,), verified=verified, resolved_roots=resolved_roots): entry
+            for entry in svn.status([branch])}
 
 
-def merge_conflicts(entries: dict[Path, StatusEntry], root: Path) -> list[dict]:
+def merge_conflicts(svn: SvnCli, entries: dict[Path, StatusEntry], root: Path) -> list[dict]:
     conflicts = []
     for path, entry in entries.items():
         for kind in conflict_kinds(entry):
             binary, snippet = conflict_snippet(path) if kind == 'text' else (False, None)
+            if kind == 'text' and not binary and path.is_file() and svn.has_binary_mime_type(path):
+                binary, snippet = True, None
             conflicts.append({'path': relative(root, path), 'kind': kind, 'tree_conflicted': entry.tree_conflicted,
                               'is_binary': binary, 'conflict_snippet': snippet})
     return conflicts
+
+
+def merge_skipped_paths(output: str) -> bool:
+    return any(line.lstrip().startswith(('Skipped ', '跳过', '略過')) for line in output.splitlines())
 
 
 def merge_result(svn: SvnCli, project: Project, request) -> dict:
@@ -225,7 +325,7 @@ def merge_result(svn: SvnCli, project: Project, request) -> dict:
     check_merge_status(svn, root, branch, request.allow_dirty_workspace)
     ranges = revision_ranges(request.version_range)
     source_url = svn.url(trunk)
-    svn.merge(source_url, branch, ranges)
+    output = svn.merge(source_url, branch, ranges)
     entries = merge_status(svn, branch)
     changed_files = []
     mergeinfo_dirs = []
@@ -236,15 +336,78 @@ def merge_result(svn: SvnCli, project: Project, request) -> dict:
         if not path.exists() and entry.item == 'deleted':
             is_dir = any(node.get('kind') == 'dir' for node in svn.info([path]))
         label = relative(root, path)
-        if (is_dir and entry.item == 'normal' and entry.properties == 'modified' and not entry.tree_conflicted
-                and 'svn:mergeinfo' in svn.changed_properties(path)):
+        if is_dir and not entry.tree_conflicted and (
+                (entry.item == 'normal' and entry.properties == 'modified'
+                 and (props := svn.changed_properties(path))
+                 and props <= {'svn:mergeinfo', 'svn:ignore', 'svn:global-ignores'})
+                or entry.status in {'A', 'D', 'R'}):
             mergeinfo_dirs.append(label)
         changed_files.append({'path': label, 'status': entry.status, 'item': entry.item,
                               'properties': entry.properties, 'is_dir': is_dir})
-    conflicts = merge_conflicts(entries, root)
+    conflicts = merge_conflicts(svn, entries, root)
+    e155015 = 'E155015' in output
+    skipped = merge_skipped_paths(output)
     return {'source_url': source_url, 'target_rel_path': relative(root, branch), 'merged_ranges': ranges,
             'changed_files': changed_files, 'mergeinfo_dirs': mergeinfo_dirs,
-            'conflicts': conflicts, 'has_conflicts': bool(conflicts)}
+            'conflicts': conflicts, 'has_conflicts': bool(conflicts),
+            'more_revisions_pending': e155015,
+            'incomplete': skipped or (not conflicts and (e155015 or 'Summary of conflicts:' in output))}
+
+
+def merge_reverse(svn: SvnCli, project: Project, request, ctx: JobContext) -> dict:
+    ctx.result = {'workspace_owned': False}
+    branch = merge_target(project, request)
+    root = project.branch_local_root
+    allow_dirty = request.allow_dirty_workspace
+    check_merge_status(svn, root, branch, allow_dirty)
+    # update 本身也可能留下树冲突；它开始后不能假定工作副本未被修改。
+    ctx.result = {'workspace_owned': not allow_dirty}
+    svn.update(branch)
+    check_merge_status(svn, root, branch, allow_dirty)
+    ctx.result = {'workspace_owned': False}
+    existing = {path for path, entry in merge_status(svn, branch).items() if entry.status != '?'} if allow_dirty else set()
+    if existing:
+        # 即使允许脏工作区，也不能将原有改动与反向合并混在同一路径上。
+        source = svn.url(branch)
+        changed = svn.call('diff', '--summarize', '--xml', '-c', str(request.revision), '--', f'{source}@HEAD', xml=True)
+        prefix = unquote(source).rstrip('/')
+        touched = set()
+        for entry in parse_diff(changed):
+            url = unquote(entry.path)
+            if url != prefix and not url.startswith(prefix + '/'):
+                raise RunnerError('SVN_SCOPE_UNKNOWN', '无法确定反向合并的变更范围。', 409)
+            touched.add(inside(branch, url[len(prefix):].lstrip('/')))
+        if any(path.is_relative_to(target) or target.is_relative_to(path) for path in existing for target in touched):
+            raise RunnerError('DIRTY_WORKING_COPY', '本地改动与待回滚修订的路径重叠，无法精准提交。', 409)
+
+    ctx.result = {'workspace_owned': not existing}
+    output = svn.reverse_merge(branch, request.revision)
+    entries = merge_status(svn, branch)
+    conflicts = merge_conflicts(svn, entries, root)
+    changed = {path: entry for path, entry in entries.items() if path not in existing and entry.status != '?'}
+    receipt = {'rolled_back': False, 'has_conflicts': bool(conflicts), 'conflicts': conflicts,
+               'rollback_revision': None, 'changed_files': [relative(root, path) for path in sorted(changed)]}
+    if conflicts:
+        return receipt
+    if 'E155015' in output or 'Summary of conflicts:' in output or merge_skipped_paths(output):
+        raise RunnerError('REVERSE_MERGE_INCOMPLETE', 'SVN 报告回滚未完整应用，已保留现场，未提交。', 409)
+    if not changed:
+        return {**receipt, 'rolled_back': True, 'already_clean': True}
+
+    targets = {}
+    for path, entry in changed.items():
+        if entry.status not in {'A', 'M', 'D', 'R'}:
+            raise RunnerError('COMMIT_PATH_NOT_READY', '反向合并后存在不可提交的路径，已保留现场。', 409)
+        kind = next((node.get('kind') for node in svn.info([path])), None) if not path.exists() else (
+            'dir' if path.is_dir() else 'file')
+        if kind not in {'dir', 'file'}:
+            raise RunnerError('SVN_SCOPE_UNKNOWN', '无法确定反向合并的提交目标类型。', 409)
+        targets[path] = kind
+    # 明确列出文件和目录（包括 mergeinfo），目录始终以 --depth empty 提交。
+    revision = svn.commit_targets(targets, request.message, ctx.directory)
+    if revision is None:
+        raise RunnerError('SVN_REVISION_UNKNOWN', '未能确认回滚提交修订号，请核对 SVN 日志。', 409)
+    return {**receipt, 'rolled_back': True, 'rollback_revision': revision}
 
 
 def merge_abort(svn: SvnCli, project: Project, request) -> dict:
@@ -274,22 +437,59 @@ def merge_abort(svn: SvnCli, project: Project, request) -> dict:
                                  for path, entry in remaining.items()]}
 
 
+def _write_merged_text(path: Path, content: str) -> None:
+    for marker in ('<<<<<<<', '=======', '>>>>>>>'):
+        if any(line.startswith(marker) for line in content.splitlines()):
+            raise RunnerError('INVALID_MERGED_CONTENT', f'融合代码仍包含未清理的冲突标记：{path.name}', 422)
+    encoding = 'utf-8'
+    if path.is_file():
+        raw = path.read_bytes()
+        if raw.startswith(b'\xef\xbb\xbf'):
+            encoding = 'utf-8-sig'
+        else:
+            try:
+                raw.decode('utf-8')
+                encoding = 'utf-8'
+            except UnicodeDecodeError:
+                encoding = 'gbk'
+    path.write_bytes(content.encode(encoding, errors='strict'))
+
+
 def merge_resolve(settings: Settings, project: Project, request, svn: SvnCli, ctx: JobContext) -> dict:
     branch = merge_target(project, request)
     root = project.branch_local_root
     resolutions = {}
+    merged_contents = {}
     for item in request.resolutions:
         path = allowed_absolute(inside(root, item.path), (branch,))
         if path in resolutions and resolutions[path] != item.accept:
             raise RunnerError('DUPLICATE_RESOLUTION', '同一路径不能指定不同的冲突处理策略。', 422)
         resolutions[path] = item.accept
+        if item.merged_content is not None:
+            if item.accept != 'working':
+                raise RunnerError('INVALID_MERGED_CONTENT', '写入融合代码时 accept 必须为 working。', 422)
+            merged_contents[path] = item.merged_content
     before = merge_status(svn, branch)
     attempted = {path: accept for path, accept in resolutions.items()
                  if path in before and conflict_kinds(before[path])}
+    for path in attempted.keys() & merged_contents.keys():
+        binary, _ = conflict_snippet(path)
+        if (conflict_kinds(before[path]) != ['text'] or not path.is_file() or binary
+                or svn.has_binary_mime_type(path)):
+            raise RunnerError('INVALID_MERGED_CONTENT', f'仅非二进制文本冲突支持写入融合代码：{path.name}', 422)
     for path, accept in attempted.items():
-        svn.resolve(path, accept)
+        entry = before[path]
+        if path in merged_contents:
+            _write_merged_text(path, merged_contents[path])
+            svn.resolve(path, 'working')
+        elif entry.tree_conflicted:
+            svn.resolve_tree_conflict(path, accept)
+            if entry.item == 'conflicted' or entry.properties == 'conflicted':
+                svn.resolve(path, accept)
+        else:
+            svn.resolve(path, accept)
     after = merge_status(svn, branch)
-    remaining = merge_conflicts(after, root)
+    remaining = merge_conflicts(svn, after, root)
     result = {'resolved_count': sum(path not in after or not conflict_kinds(after[path]) for path in attempted),
               'remaining_conflicts': remaining, 'unity_result': None}
     ctx.result = result
@@ -316,10 +516,22 @@ def merge_resolve(settings: Settings, project: Project, request, svn: SvnCli, ct
 
 
 def merge_commit(project: Project, request, svn: SvnCli, directory: Path) -> dict:
-    unity_batch.check_lock(project.unity_project)
+    # 纯 SVN 提交不启动 Unity 批处理；strict_scope 会在提交前严格核对工作区改动清单。
     root = project.branch_local_root
-    mergeinfo = list(dict.fromkeys(inside(root, path) for path in request.mergeinfo_dirs))
-    paths = list(dict.fromkeys(inside(root, path) for path in request.paths))
+    resolved_root = root.resolve()
+    verified: set[Path] = set()
+    mergeinfo = list(dict.fromkeys(
+        inside(root, path, verified=verified, resolved_root=resolved_root) for path in request.mergeinfo_dirs
+    ))
+    paths = list(dict.fromkeys(
+        inside(root, path, verified=verified, resolved_root=resolved_root) for path in request.paths
+    ))
+    if request.strict_scope is not None:
+        target = inside(root, request.strict_scope)
+        entries = merge_status(svn, target)
+        changed = {path for path, entry in entries.items() if entry.status != '?'}
+        if any(conflict_kinds(entry) for entry in entries.values()) or changed != set(mergeinfo) | set(paths):
+            raise RunnerError('MERGE_SCOPE_CHANGED', '工作副本与自动提交清单不一致，已暂停提交，请人工复核。', 409)
     revision = svn.merge_commit(mergeinfo, paths, request.message, directory)
     return {'revision': revision,
             'committed_files': [relative(root, path) for path in paths],

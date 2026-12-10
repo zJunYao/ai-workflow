@@ -133,7 +133,9 @@ async def rerun(batch_id: str, stage: Literal['S1', 'S2', 'S4'], request: Reques
         if stage == 'S1':
             row = start_export(session, batch)
         else:
-            payload = package_plan(session, batch) if stage == 'S4' else None
+            payload = None
+            if stage == 'S4':
+                payload = package_plan(session, batch, skip_empty=bool(previous.input_payload.get('no_images')))
             row = add_stage(session, batch, stage, 'PENDING', payload)
         batch.status = 'RUNNING'
         run_id = row.id

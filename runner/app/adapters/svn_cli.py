@@ -99,8 +99,25 @@ class SvnCli:
         self.timeout = timeout
         self.logger = log
 
+    @staticmethod
+    def _auth_args(existing: tuple[str, ...] | list[str] = ()) -> list[str]:
+        extra: list[str] = []
+        user = os.environ.get('SVN_USERNAME', '').strip()
+        pwd = os.environ.get('SVN_PASSWORD', '')
+        config_dir = os.environ.get('SVN_CONFIG_DIR', '').strip()
+        if user:
+            extra.extend(['--username', user])
+            if pwd:
+                extra.extend(['--password', pwd])
+            if '--no-auth-cache' not in existing:
+                extra.append('--no-auth-cache')
+        if config_dir and '--config-dir' not in existing:
+            extra.extend(['--config-dir', config_dir])
+        return extra
+
     def call(self, command: str, *args: str, xml: bool = False, cwd: Path | None = None) -> str:
-        _, out, _ = run_process(self.executable, [command, '--non-interactive', '--trust-server-cert', *args],
+        auth = self._auth_args(args)
+        _, out, _ = run_process(self.executable, [command, '--non-interactive', '--trust-server-cert', *auth, *args],
                                 self.timeout, self.logger, tool='SVN', echo_output=not xml, cwd=cwd)
         return out
 
@@ -125,9 +142,17 @@ class SvnCli:
         args = ['--dry-run', '--allow-mixed-revisions'] if dry_run else []
         # 某些 SVN 客户端不会正确剥离合并目标的 peg 后缀；用目标目录下的 . 避免歧义。
         command_args = [*args, '--accept', 'postpone', *self.revision_args(ranges),
-                        '--', f'{source_url}@HEAD', '.']
+                         '--', f'{source_url}@HEAD', '.']
+        return self._merge(target, command_args)
+
+    def reverse_merge(self, target: Path, revision: int) -> str:
+        source_url = self.url(target)
+        return self._merge(target, ['--accept', 'postpone', '-c', f'-{revision}', '--', f'{source_url}@HEAD', '.'])
+
+    def _merge(self, target: Path, command_args: list[str]) -> str:
+        auth = self._auth_args(command_args)
         code, stdout, stderr = run_process(self.executable,
-                                            ['merge', '--non-interactive', '--trust-server-cert', *command_args],
+                                            ['merge', '--non-interactive', '--trust-server-cert', *auth, *command_args],
                                             self.timeout, self.logger, tool='SVN', cwd=target, check=False)
         output = stdout + stderr
         if code and 'Summary of conflicts:' not in output and 'E155015' not in output:
@@ -137,9 +162,64 @@ class SvnCli:
     def resolve(self, path: Path, accept: str) -> None:
         self.call('resolve', '--depth', 'empty', '--accept', accept, '--', peg(path))
 
+    def delete(self, path: Path) -> None:
+        self.call('delete', '--force', '--', peg(path))
+
+    def add(self, path: Path) -> None:
+        self.call('add', '--force', '--', peg(path))
+
+    def resolve_tree_conflict(self, path: Path, accept: str) -> None:
+        tc = None
+        for entry in self.info([path]):
+            node = entry.find('tree-conflict')
+            if node is not None:
+                tc = node
+                break
+        # SVN 命令行对树冲突仅允许 --accept working；先解除树冲突标记，再按主干/分支意图落盘。
+        self.resolve(path, 'working')
+        if accept != 'theirs-full' or tc is None:
+            return
+        action = tc.get('action', '')
+        if action == 'delete':
+            if path.exists():
+                self.delete(path)
+            return
+        right = tc.find("version[@side='source-right']")
+        if right is not None and right.get('kind') == 'file':
+            repos_url = (right.get('repos-url') or '').rstrip('/')
+            rel_path = (right.get('path-in-repos') or '').lstrip('/')
+            revision = right.get('revision') or ''
+            if repos_url and rel_path and revision:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                source = f'{repos_url}/{quote(rel_path)}@{revision}'
+                self.call('export', '--force', '-q', '--ignore-externals', '--ignore-keywords',
+                          '-r', revision, '--', source, str(path))
+                st = self.status([path], depth='empty')
+                if st and st[0].item == 'unversioned':
+                    self.add(path)
+
+    @staticmethod
+    def _chunk_paths(paths: list[Path], *, max_chars: int = 16000) -> list[list[Path]]:
+        chunks: list[list[Path]] = []
+        current: list[Path] = []
+        used = 0
+        for path in paths:
+            cost = len(peg(path)) + 4
+            if current and used + cost > max_chars:
+                chunks.append(current)
+                current, used = [], 0
+            current.append(path)
+            used += cost
+        if current:
+            chunks.append(current)
+        return chunks
+
     def info(self, paths: list[Path]) -> list[ET.Element]:
-        return ET.fromstring(self.call('info', '--xml', '--depth', 'empty', '--',
-                                       *map(peg, paths), xml=True)).findall('entry') if paths else []
+        entries: list[ET.Element] = []
+        for chunk in self._chunk_paths(paths):
+            entries.extend(ET.fromstring(self.call('info', '--xml', '--depth', 'empty', '--',
+                                                   *map(peg, chunk), xml=True)).findall('entry'))
+        return entries
 
     def changed_properties(self, path: Path) -> set[str]:
         def properties(*args):
@@ -150,8 +230,47 @@ class SvnCli:
         base, working = properties('-r', 'BASE'), properties()
         return {name for name in base.keys() | working.keys() if base.get(name) != working.get(name)}
 
+    def has_binary_mime_type(self, path: Path) -> bool:
+        output = self.call('proplist', '--verbose', '--xml', '--depth', 'empty', '--', peg(path), xml=True)
+        node = ET.fromstring(output).find("./target/property[@name='svn:mime-type']")
+        if node is None:
+            return False
+        mime = (node.text or '').partition(';')[0].strip().lower()
+        return bool(node.get('encoding') or (mime and not mime.startswith('text/')
+                    and mime not in {'image/x-xbitmap', 'image/x-xpixmap'}))
+
     def revert_recursive(self, path: Path) -> None:
         self.call('revert', '-R', '--', peg(path))
+
+    def log_range(self, path: Path, first_rev: int, last_rev: int, limit: int, *, verbose: bool = True) -> list[LogEntry]:
+        args = ['-v', '--stop-on-copy'] if verbose else []
+        scope = None
+        if verbose:
+            info = ET.fromstring(self.call('info', '--xml', '--', peg(path), xml=True))
+            relative_url = info.findtext('./entry/relative-url', '')
+            if not relative_url.startswith('^/'):
+                raise RunnerError('SVN_SCOPE_UNKNOWN', '无法确定检索目录在 SVN 仓库中的位置。', 409)
+            scope = unquote(relative_url[1:]).rstrip('/')
+        entries = parse_log(self.call('log', '--xml', *args, '-r', f'{last_rev}:{first_rev}', '-l', str(limit),
+                                      '--', peg(path), xml=True))
+        if not verbose or scope is None:
+            return entries
+        return [
+            entry.model_copy(update={'changed_paths': [
+                item for item in entry.changed_paths if item.path == scope or item.path.startswith(scope + '/')
+            ]}) for entry in entries
+        ]
+
+    def mergeinfo_revs(self, source_url: str, target: Path, *, kind: str = 'eligible') -> list[int]:
+        if kind not in {'merged', 'eligible'}:
+            raise ValueError('kind must be merged or eligible')
+        output = self.call('mergeinfo', '--show-revs', kind, '--', f'{source_url}@HEAD', peg(target), xml=True)
+        revs = []
+        for line in output.splitlines():
+            match = re.fullmatch(r'r(\d+)', line.strip())
+            if match:
+                revs.append(int(match.group(1)))
+        return sorted(set(revs))
 
     def log(self, path: Path, limit: int, *, verbose=False, path_filter='', keyword='') -> list[LogEntry]:
         include_paths = verbose or bool(keyword)
@@ -214,9 +333,13 @@ class SvnCli:
     def status(self, paths: list[Path], *, depth: str = 'infinity') -> list[StatusEntry]:
         if not paths:
             return []
-        output = self.call('status', '--xml', '--ignore-externals', '--depth', depth, '--',
-                           *[peg(path) for path in paths], xml=True)
-        return list({entry.path: entry for entry in parse_status(output)}.values())
+        merged: dict[str, StatusEntry] = {}
+        for chunk in self._chunk_paths(paths):
+            output = self.call('status', '--xml', '--ignore-externals', '--depth', depth, '--',
+                               *[peg(path) for path in chunk], xml=True)
+            for entry in parse_status(output):
+                merged[entry.path] = entry
+        return list(merged.values())
 
     def update(self, path: Path, revision: int | None = None) -> str:
         args = ['-r', str(revision)] if revision is not None else []
@@ -235,9 +358,9 @@ class SvnCli:
                               [entry.model_dump() for entry in entries])
         if not entries:
             return None
-        return self._commit_targets({Path(entry.path): 'file' for entry in entries}, message, directory)
+        return self.commit_targets({Path(entry.path): 'file' for entry in entries}, message, directory)
 
-    def _commit_targets(self, kinds: dict[Path, str], message: str, directory: Path) -> int | None:
+    def commit_targets(self, kinds: dict[Path, str], message: str, directory: Path) -> int | None:
         with TemporaryDirectory(dir=directory) as temp:
             targets = Path(temp) / 'targets.txt'
             log_message = Path(temp) / 'message.txt'
@@ -278,15 +401,24 @@ class SvnCli:
         return int(match[1]) if match else None
 
     def merge_commit(self, mergeinfo_dirs: list[Path], paths: list[Path], message: str, directory: Path) -> int | None:
-        """只提交审批目录的属性和审批文件；目录永远不会扩大为递归提交。"""
+        """只提交审批目录（mergeinfo 属性目录及合并新增/删除/替换的目录）和审批文件；目录均以 --depth empty 提交。"""
         entries = {Path(entry.path): entry for entry in self.status([*mergeinfo_dirs, *paths], depth='empty')}
         for path in mergeinfo_dirs:
+            entry = entries.get(path)
+            if not entry or entry.tree_conflicted:
+                raise RunnerError('MERGEINFO_NOT_READY', '合并记录目录存在冲突或未纳管状态。', 409)
+            if entry.status in {'A', 'D', 'R'}:
+                if entry.status != 'D' and not path.is_dir():
+                    raise RunnerError('MERGEINFO_DIR_REQUIRED', 'mergeinfo_dirs 必须全部为目录。', 409)
+                if entry.status == 'D' and not any(node.get('kind') == 'dir' for node in self.info([path])):
+                    raise RunnerError('MERGEINFO_DIR_REQUIRED', 'mergeinfo_dirs 必须全部为目录。', 409)
+                continue
             if not path.is_dir():
                 raise RunnerError('MERGEINFO_DIR_REQUIRED', 'mergeinfo_dirs 必须全部为现有目录。', 409)
-            entry = entries.get(path)
-            if (not entry or entry.item != 'normal' or entry.properties != 'modified' or entry.status != 'M'
-                    or self.changed_properties(path) != {'svn:mergeinfo'}):
-                raise RunnerError('MERGEINFO_NOT_READY', '合并记录目录必须只有未冲突的 svn:mergeinfo 属性修改。', 409)
+            changed_props = self.changed_properties(path)
+            if (entry.item != 'normal' or entry.properties != 'modified' or entry.status != 'M'
+                    or not changed_props or not changed_props <= {'svn:mergeinfo', 'svn:ignore', 'svn:global-ignores'}):
+                raise RunnerError('MERGEINFO_NOT_READY', '合并记录目录必须只有未冲突的 svn:mergeinfo / svn:ignore 属性修改。', 409)
         for path in paths:
             if path.is_dir():
                 raise RunnerError('COMMIT_FILE_REQUIRED', '提交文件清单不能包含目录。', 409)
@@ -294,4 +426,4 @@ class SvnCli:
             if not entry or entry.status not in {'A', 'M', 'D', 'R'}:
                 raise RunnerError('COMMIT_PATH_NOT_READY', '提交清单含有未 add、缺失、冲突或未修改的路径。', 409)
         kinds = dict.fromkeys(mergeinfo_dirs, 'dir') | dict.fromkeys(paths, 'file')
-        return self._commit_targets(kinds, message, directory)
+        return self.commit_targets(kinds, message, directory)

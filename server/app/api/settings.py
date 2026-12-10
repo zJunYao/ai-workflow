@@ -76,7 +76,8 @@ def persist(state, section, candidate):
 
 def rebuild_copilot(state):
     state.copilot = (OpsCopilotSkill(read_session=state.db.read, svn_log=state.runner.svn_log,
-        scan_files=state.runner.scan_files, llm=state.llm, settings=state.settings, log_root=state.workflow.root)
+        scan_files=state.runner.scan_files, mergeinfo_eligible=state.runner.mergeinfo_eligible,
+        llm=state.llm, settings=state.settings, log_root=state.workflow.root)
         if state.settings.llm.copilot_enabled else None)
 
 

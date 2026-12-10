@@ -102,7 +102,7 @@ code, pre, .mono { font-family: Consolas, 'Courier New', monospace; }
 .button.drop { color: #a5283e; border-color: #e5b9c2; }
 .button.danger { color: #a5283e; border-color: #e5b9c2; }
 .button.danger:hover:not(:disabled) { background: #fce9ef; }
-.status-completed { color: #126953; background: #ddf3ec; }
+.status-completed, .status-rolled_back { color: #126953; background: #ddf3ec; }
 .qa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: .8rem; }
 .qa-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .qa-stat { display: grid; gap: .15rem; padding: .65rem .85rem; border-radius: .5rem; }
@@ -291,10 +291,11 @@ a.identifier:hover { text-decoration: underline; }
 .merge-module-row > span:nth-child(2) { display: grid; gap: .12rem; min-width: 0; }
 .merge-module-row small { color: var(--muted); overflow-wrap: anywhere; }
 .merge-module-row .status { font-size: .7rem; padding: .15rem .4rem; }
+.merge-module-badges { display: grid; justify-items: end; gap: .25rem; }
 .merge-status-dot { width: .55rem; height: .55rem; border-radius: 50%; background: #9aabba; }
-.merge-status-dot.status-committed, .merge-status-dot.status-ready_commit { background: #16856e; }
+.merge-status-dot.status-committed, .merge-status-dot.status-ready_commit, .merge-status-dot.status-rolled_back { background: #16856e; }
 .merge-status-dot.status-failed, .merge-status-dot.status-conflict_review { background: #b73a50; }
-.merge-status-dot.status-merging, .merge-status-dot.status-resolving, .merge-status-dot.status-committing { background: #2b73a4; }
+.merge-status-dot.status-merging, .merge-status-dot.status-resolving, .merge-status-dot.status-committing, .merge-status-dot.status-rolling_back { background: #2b73a4; }
 .merge-main { display: grid; gap: 1rem; min-width: 0; }
 .merge-path { overflow-wrap: anywhere; }
 .merge-preview-list { max-height: 12rem; overflow: auto; }
@@ -319,6 +320,17 @@ a.identifier:hover { text-decoration: underline; }
 .merge-config-panel .table-scroll table { min-width: 30rem; }
 .merge-config-panel td { vertical-align: top; overflow-wrap: anywhere; }
 .merge-review-warning { background: #fff3d6; color: #704a08; }
+.merge-risk-p0 { background: #fce8e6; color: #9b221c; }
+.merge-risk-p1 { background: #fff3d6; color: #704a08; }
+.merge-risk-p2 { background: #e8f0fe; color: #174c94; }
+.merge-risk-p3 { background: #e6f4ea; color: #1d5e3f; }
+.merge-audit-group { background: #fff; border: 1px solid var(--line); border-radius: .45rem; }
+.merge-audit-group > summary { padding: .45rem .6rem; cursor: pointer; }
+.merge-audit-item { border-top: 1px solid var(--line); padding: .5rem .65rem; }
+article.merge-audit-item { display: grid; gap: .35rem; }
+.merge-audit-item summary { cursor: pointer; }
+.merge-audit-item p { margin: 0; }
+.merge-audit-file { padding-top: .35rem; gap: .35rem; }
 .merge-config-panel .notice.success { background: #e9f7ef; color: #1d5e3f; }
 .commit-panel fieldset { display: grid; gap: .4rem; border: 1px solid var(--line); border-radius: .45rem; padding: .7rem; min-inline-size: 0; }
 .commit-panel legend { padding-inline: .3rem; color: var(--muted); font-weight: 700; }

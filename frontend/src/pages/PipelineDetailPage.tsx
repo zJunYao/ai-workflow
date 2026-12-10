@@ -95,15 +95,16 @@ function Pipeline({ id }: { id: string }) {
     } catch (err) { setError(errorText(err)); } finally { setBusy(false); }
   }
   const isTextOnly = batch.workflow_type === 'TEXT_ONLY';
+  const noDeliveryImages = batch.stage_runs.filter((row) => row.stage_key === 'S5').at(-1)?.output_payload.no_images === true;
   return <><Link to={isTextOnly ? '/workflows/text' : '/workflows/art'} className="breadcrumb"><ArrowLeft size={16} />{isTextOnly ? '文本翻译' : '图片翻译'}</Link><header className="page-head"><div>
     <p className="eyebrow">{isTextOnly ? '文本翻译进度' : '图片翻译进度'}</p><h1>{batch.batch_code}</h1><p className="muted">{batch.project_id} · {workflowNames[batch.workflow_type]} · 发起人：{batch.created_by}</p>
     </div><Status state={batch.status} /></header>
     {error && !confirm && <p role="alert" className="notice error">{error}</p>}
     <section className="panel step-panel"><PipelineStepper runs={batch.stage_runs} current={batch.current_stage} selected={stage} workflowType={batch.workflow_type} onSelect={(value) => { setSelected(value === batch.current_stage ? null : value); setAttempt(''); }} /></section>
     {batch.current_stage === 'S0' && batch.approval_card && <section className="notice between"><div><strong>导出计划待确认</strong><p>确认后会在 Runner 上开始导出。</p></div><button className="button primary" onClick={() => setConfirm('approve')}>确认并开始导出 <ArrowRight size={16} /></button></section>}
-    {!isTextOnly && batch.current_stage === 'S3' && <section className="notice between"><div><strong>策划审核待处理</strong><p>请审阅 AI 分类与文案，再确认筛图打包。</p></div><Link className="button primary" to={`/batches/${id}/triage`}>进入图文审核 <ArrowRight size={16} /></Link></section>}
-    {batch.current_stage === 'S5' && <section className="notice between"><div><strong>外发产物已生成，等待回传</strong><p>输出文件位于 Runner 构建机，路径见下方阶段输出。</p></div>{!isTextOnly && <Link className="button" to={`/batches/${id}/triage`}>查看审核结果 <ArrowRight size={16} /></Link>}</section>}
-    {(batch.current_stage === 'S5' || batch.current_stage === 'S6' && batch.status === 'FAILED') && <ReturnForm id={id} textOnly={batch.workflow_type === 'TEXT_ONLY'} onStart={() => { setSelected(null); void load(); }} />}
+    {!isTextOnly && batch.current_stage === 'S3' && batch.status === 'WAITING_APPROVAL' && <section className="notice between"><div><strong>策划审核待处理</strong><p>请审阅 AI 分类与文案，再确认筛图打包。</p></div><Link className="button primary" to={`/batches/${id}/triage`}>进入图文审核 <ArrowRight size={16} /></Link></section>}
+    {batch.current_stage === 'S5' && <section className="notice between"><div><strong>外发产物已生成，等待回传</strong><p>{noDeliveryImages ? '无待翻译图片，仅需回传 game.xlsx。' : '输出文件位于 Runner 构建机，路径见下方阶段输出。'}</p></div>{!isTextOnly && <Link className="button" to={`/batches/${id}/triage`}>查看审核结果 <ArrowRight size={16} /></Link>}</section>}
+    {(batch.current_stage === 'S5' || batch.current_stage === 'S6' && batch.status === 'FAILED') && <ReturnForm id={id} textOnly={isTextOnly || noDeliveryImages} onStart={() => { setSelected(null); void load(); }} />}
     {hasQA && <section className="notice between"><strong>回流质检、提交审批与交付</strong><Link className="button" to={`/batches/${id}/qa`}>质检与审批中心 <ArrowRight size={16} /></Link></section>}
     {batch.current_stage === 'S4' && batch.status === 'FAILED' && <Link className="button" to={`/batches/${id}/triage`}>检查审核结果 <ArrowRight size={16} /></Link>}
     <section className="panel"><header className="panel-head"><div><p className="eyebrow">{stage}</p><h2>{stageNames[order]}</h2></div><div className="actions">
@@ -111,6 +112,7 @@ function Pipeline({ id }: { id: string }) {
       {rerunnable && <button className="button" onClick={() => setConfirm('rerun')}><RotateCcw size={16} />从此节点重跑</button>}</div></header>
       <div className="panel-body">{stage === 'S0' && <dl className="version-list">{Object.entries(batch.version_ranges_json).map(([module, version]) => <div key={module}><dt>{module}</dt><dd>{version}</dd></div>)}</dl>}
       {run ? <><div className="between"><Status state={run.status} /><small className="muted">第 {run.attempt} 次执行</small></div>{run.error_message && <p className="notice error">{run.error_message}</p>}
+        {stage === 'S3' && typeof run.output_payload.message === 'string' && <p>{run.output_payload.message}</p>}
         {['S1', 'S2', 'S4', 'S6', 'S8', 'S9', 'S10'].includes(stage) && run.log_path && <LiveLogs key={run.id} batch={id} run={run} onDone={() => { void load(); }} />}
         {stage === 'S5' && typeof run.output_payload.rejection_list === 'string' && <CopyText value={run.output_payload.rejection_list}>复制异常退回清单</CopyText>}
         <Outputs run={run} /></> : <p className="muted">此阶段尚未执行。</p>}</div>

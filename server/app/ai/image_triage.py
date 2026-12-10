@@ -4,6 +4,12 @@ import regex
 
 
 RULES = {'IMAGE_ALWAYS_KEEP': 'NEED_TRANSLATE', 'IMAGE_ALWAYS_DROP': 'NO_TEXT_DROP'}
+AUTO_REVIEWER = 'AI自动初筛'
+
+
+def triage_values(category, confidence, reason, text='', hint='', risk=False):
+    return {'ai_category': category, 'ai_confidence': confidence, 'ai_reason': reason,
+            'ai_text': text, 'ai_highlight_hint': hint, 'is_effect_risk': risk}
 
 
 class ImageTriageSkill:
@@ -25,16 +31,27 @@ class ImageTriageSkill:
         pattern = pattern.replace('\\', '/').casefold()
         return path.casefold() == pattern if rule['match_mode'] == 'exact' else fnmatchcase(path.casefold(), pattern)
 
-    async def classify(self, asset, load_image):
-        text = asset['ocr_text'].strip()
+    def path_rule(self, asset):
         path = asset['rel_path'].replace('\\', '/')
-        hint = ''
-        risk = False
         rule = next((rule for rule in self.rules if self.matches(rule, path)), None)
         if rule:
-            category, confidence = RULES[rule['rule_type']], 1.0
-            reason = '匹配路径规则：' + rule['pattern']
-        elif not self.llm.enabled:
+            return self.protect_texture(asset, triage_values(RULES[rule['rule_type']], 1.0,
+                '匹配路径规则：' + rule['pattern'], asset['ocr_text'].strip()))
+
+    @staticmethod
+    def protect_texture(asset, values):
+        if asset['module_name'] == 'Texture':
+            return {**values, 'is_effect_risk': True, 'ai_category': 'EFFECT_NEED_FOLLOWUP'}
+        return values
+
+    async def classify(self, asset, load_image):
+        return self.path_rule(asset) or await self.classify_unmatched(asset, load_image)
+
+    async def classify_unmatched(self, asset, load_image):
+        text = asset['ocr_text'].strip()
+        hint = ''
+        risk = False
+        if not self.llm.enabled:
             category, confidence = ('NEED_TRANSLATE', .85) if text else ('UNCERTAIN', 0)
             reason = 'VLM 未启用，按 OCR 初筛。' if text else '无 OCR 文本，请人工确认。'
         else:
@@ -47,8 +64,4 @@ class ImageTriageSkill:
                     category = 'UNCERTAIN'
             except Exception:
                 category, confidence, reason = 'UNCERTAIN', 0, 'VLM解析失败，请人工确认'
-        if asset['module_name'] == 'Texture':
-            risk = True
-            category = 'EFFECT_NEED_FOLLOWUP'
-        return {'ai_category': category, 'ai_confidence': confidence, 'ai_reason': reason,
-                'ai_text': text, 'ai_highlight_hint': hint, 'is_effect_risk': risk}
+        return self.protect_texture(asset, triage_values(category, confidence, reason, text, hint, risk))

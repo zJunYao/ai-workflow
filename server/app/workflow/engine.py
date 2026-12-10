@@ -7,14 +7,15 @@ from collections import defaultdict
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
-from ..clients.runner_client import RunnerFailure
+from ..ai.image_triage import AUTO_REVIEWER
 from ..ai.translation_qa import QAError
+from ..clients.runner_client import RunnerFailure
 from ..clients.webhook import notify_approval, notify_review
 from ..db.models import ApprovalCard, Asset, Batch, QAIssue, StageRun, now, uid
 from . import return_stages, stages
 
 
-STAGES = {'S0': '计划确认', 'S1': '导出与 OCR', 'S2': 'AI 初筛', 'S3': '策划审图', 'S4': '筛图打包', 'S5': '等待回传'}
+STAGES = {'S0': '计划确认', 'S1': '增量导出', 'S2': 'AI 初筛', 'S3': '策划审图', 'S4': '筛图打包', 'S5': '等待回传'}
 EXECUTOR = {'S0': 'HUMAN', 'S1': 'RUNNER', 'S2': 'AI_AGENT', 'S3': 'HUMAN', 'S4': 'RUNNER', 'S5': 'HUMAN'}
 STAGES.update(S6='回传校验与质检', S7='人工质检', S8='回导与构建', S9='提交确认', S10='提交与报告')
 EXECUTOR.update(S6='AI_AGENT', S7='HUMAN', S8='RUNNER', S9='HUMAN', S10='RUNNER')
@@ -163,6 +164,12 @@ class WorkflowEngine:
                         add_stage(session, batch, 'S2', 'PENDING')
                         continue
                     if stage == 'S2':
+                        if batch.auto_package and batch.workflow_type != 'TEXT_ONLY':
+                            message = approve_triage_automatically(session, batch, output['prefilled'])
+                            self.log(run['id'], message)
+                            if batch.status == 'RUNNING':
+                                continue
+                            return
                         pending = session.scalar(select(func.count()).select_from(Asset).where(
                             Asset.batch_id == batch_id, Asset.human_decision == 'PENDING'))
                         review = add_stage(session, batch, 'S3', 'WAITING_HUMAN')
@@ -174,6 +181,8 @@ class WorkflowEngine:
                         waiting = add_stage(session, batch, 'S5', 'SUCCEEDED')
                         waiting.output_payload = {'batch_path': exported.get('batch_path'), 'text': exported.get('text'),
                                                   'packages': output['modules']}
+                        if run['input_payload'].get('no_images'):
+                            waiting.output_payload = {**waiting.output_payload, 'no_images': True}
                         batch.status = 'WAITING_EXTERNAL'
                     elif stage == 'S6':
                         session.add_all(QAIssue(batch_id=batch_id, stage_run_id=current.id, **issue) for issue in issues)
@@ -225,10 +234,38 @@ def qa_card(session, batch, stage, source_id, output):
     batch.status = 'WAITING_APPROVAL'
 
 
-def package_plan(session, batch, *, confirm_pending_by=None):
+def approve_triage_automatically(session, batch, prefilled):
+    decisions = dict(session.execute(select(Asset.human_decision, func.count()).where(
+        Asset.batch_id == batch.id).group_by(Asset.human_decision)).all())
+    pending_kept = decisions.get('PENDING', 0)
+    kept = decisions.get('KEEP', 0) + pending_kept
+    dropped = decisions.get('DROP', 0)
+    summary = f'自动审图完成：保留 {kept} 张（含疑难或待确认 {pending_kept} 张），剔除 {dropped} 张。'
+    if not kept:
+        summary += '无待翻译图片。'
+
+    review = add_stage(session, batch, 'S3', 'SUCCEEDED')
+    review.output_payload = {'decision': 'AUTO_APPROVE_AND_PACKAGE', 'kept': kept, 'dropped': dropped,
+                             'skipped': decisions.get('SKIP', 0), 'pending_kept': pending_kept,
+                             'prefilled': prefilled, 'message': summary}
+    session.add(ApprovalCard(batch_id=batch.id, stage_run_id=review.id, card_type='IMAGE_TRIAGE_CONFIRM',
+        assignee_role='PLANNER', title='自动审图确认', status='APPROVED', payload_json=review.output_payload,
+        decided_by=AUTO_REVIEWER, decided_at=review.finished_at,
+        decision_action=review.output_payload['decision'], decision_comment=summary))
+    if not kept and batch.workflow_type == 'ART_ONLY':
+        batch.status, batch.summary_md = 'COMPLETED', summary
+    else:
+        payload = package_plan(session, batch, confirm_pending_by=AUTO_REVIEWER, skip_empty=True)
+        add_stage(session, batch, 'S4', 'PENDING', payload)
+    return summary
+
+
+def package_plan(session, batch, *, confirm_pending_by=None, skip_empty=False):
     rows = list(session.scalars(select(Asset).where(Asset.batch_id == batch.id).order_by(Asset.module_name, Asset.rel_path)))
     if any(row.human_decision == 'PENDING' for row in rows) and not confirm_pending_by:
         raise HTTPException(409, '还有待确认图片，请完成审核或确认将待确认图片全部保留。')
+    if skip_empty and not any(row.human_decision in {'KEEP', 'PENDING'} for row in rows):
+        return {'keep_by_module': {}, 'no_images': True}
     packages = defaultdict(list)
     for row in rows:
         if row.human_decision == 'PENDING':

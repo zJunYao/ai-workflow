@@ -48,7 +48,7 @@ export type Stage = 'S0' | 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7' | 'S8'
 export type Workflow = 'ART_AND_TEXT' | 'ART_ONLY' | 'TEXT_ONLY';
 export type Bucket = 'UNCERTAIN' | 'NEED_TRANSLATE' | 'NO_TEXT_DROP';
 export type Decision = 'KEEP' | 'DROP' | 'PENDING' | 'SKIP';
-export interface Plan { project_id: string; version_ranges_json: Record<string, string>; workflow_type: Workflow; created_by: string }
+export interface Plan { project_id: string; version_ranges_json: Record<string, string>; workflow_type: Workflow; created_by: string; auto_package?: boolean }
 export interface Batch extends Plan { id: string; batch_code: string; status: string; current_stage: Stage; created_at: string; updated_at?: string; summary_md: string }
 export interface Run {
   id: string; stage_key: Stage; attempt: number; status: string; executor_type: string;
@@ -139,7 +139,9 @@ export interface MergePlanCard {
 export interface MergeCreate {
   project_id: string; title: string; created_by: string; modules: { module_name: string; version_range: string }[];
   auto_run?: boolean;
+  auto_commit?: boolean; confidence_threshold?: number;
 }
+export interface MergeRollback { decided_by: string; reason?: string }
 export interface MergeConflict {
   path: string; kind: 'text' | 'property' | 'tree'; tree_conflicted?: boolean;
   is_binary?: boolean; conflict_snippet?: string | null;
@@ -149,31 +151,44 @@ export interface MergeScope {
   changed_files: { path: string; status: string; item: string; properties: string; is_dir: boolean }[];
 }
 export interface ConflictAdvice {
-  path: string; recommended: 'theirs-full' | 'mine-full' | 'manual'; confidence: number;
+  path: string; recommended: 'theirs-full' | 'mine-full' | 'ai-merge' | 'manual'; confidence: number;
   reason: string; rule_source: string; suggest_save_ledger: boolean; verify_in_game_required: boolean;
+  merged_preview?: string;
   ledger_hits: { id: string; file_path: string; summary: string; created_at: string; related_rev: number | null }[];
 }
 export interface ConflictAnalysis {
   analyzed_at: string; degraded: boolean; summary: string; suggest_rebuild_atlas: boolean; items: ConflictAdvice[];
 }
 export interface ConfigVerification {
-  verified_at: string; config_path: string; status: 'PASSED' | 'WARNING'; summary: string;
+  verified_at: string; config_path: string; status: 'PASSED' | 'WARNING' | 'BLOCKER'; summary: string;
+  blocking_paths?: string[];
   optimized_files: string[]; unexpected_files: string[]; advice: string; model_advice?: string; log_warnings: string[];
   suspected_missing_revisions: { rev: number; author: string; date: string; message: string; matched_files: string[] }[];
+}
+export type ReviewPriority = 'P0' | 'P1' | 'P2' | 'P3';
+export interface AutoResolution {
+  path: string; accept: 'ai-merge' | 'mine-full' | 'theirs-full';
+  review_priority?: ReviewPriority; priority_label?: string; priority_reasons?: string[];
+  confidence?: number | null; rule_source?: string; verify_in_game_required?: boolean; pass_no?: number; reason?: string;
+  degraded?: boolean;
 }
 export interface MergeRun {
   id: string; module_name: string; module_rel_path: string; branch_rel_path: string; priority_group: PriorityGroup;
   version_range: string; status: string; commit_rev: number | null; error_message: string;
+  rollback_rev: number | null; rolled_back_at: string | null; rolled_back_by: string;
   runner_job_id: string | null; started_at: string | null; finished_at: string | null; log_path: string | null;
   active_operation: string | null; recovery_required: boolean; workspace_owned: boolean;
   can_retry_atlas: boolean;
+  review_priority_counts: Record<ReviewPriority, number>;
   preview_json: { source_url: string; target_rel_path: string; ranges: [number, number][];
     changes: { path: string; action: string }[]; conflicts: MergeConflict[]; has_conflicts: boolean } | null;
   merge_result_json: (MergeScope & { source_url: string; target_rel_path: string; merged_ranges: [number, number][];
-    conflicts: MergeConflict[]; has_conflicts: boolean }) | null;
-  resolve_result_json: { resolved_count?: number; remaining_conflicts?: MergeConflict[]; commit_scope?: MergeScope;
+    conflicts: MergeConflict[]; has_conflicts: boolean; more_revisions_pending?: boolean; incomplete?: boolean }) | null;
+  resolve_result_json: { resolved_count?: number; remaining_conflicts?: MergeConflict[]; commit_scope?: MergeScope; committed_scope?: MergeScope;
     ai_analysis?: ConflictAnalysis; config_verify?: ConfigVerification;
-    auto_resolved?: boolean; auto_resolutions?: { path: string; accept: string }[];
+    rollback_conflicts?: MergeConflict[]; merge_passes?: number;
+    auto_resolved?: boolean; auto_resolutions?: AutoResolution[];
+    auto_mode?: { auto_resolve: boolean; auto_commit: boolean; confidence_threshold: number };
     unity_result?: { job_id: string; success: boolean; duration_ms: number; artifacts: string[]; warnings: string[]; error: string | null } | null;
     atlas_retry?: { bundle_ui_atlas: boolean; build_target: 'Win64' | 'Android' | 'iOS' | null } } | null;
 }
@@ -188,15 +203,29 @@ export interface LedgerData {
   project_id: string; file_path: string; category: LedgerCategory; summary: string; related_rev: number | null; created_by: string;
 }
 export type LedgerEntry = LedgerData & { id: string; updated_at: string; source_merge_run_id: string | null };
+export interface MergeFilePreview {
+  path: string; status: string | null; exists: boolean; size_bytes: number;
+  kind: 'image' | 'code' | 'table' | 'binary';
+  width?: number | null; height?: number | null;
+  conflict_sides?: {
+    mine?: { exists: boolean; size_bytes: number; width?: number | null; height?: number | null };
+    theirs?: { exists: boolean; size_bytes: number; width?: number | null; height?: number | null };
+  } | null;
+  diff_text?: string; file_preview?: string;
+  diff_revision?: number | null;
+  sheets?: { name: string; rows: string[][] }[];
+  conflict_kind: string | null; conflict_snippet: string | null;
+  ai_advice: ConflictAdvice | null; auto_resolution: AutoResolution | null;
+}
 export interface MergeResolution {
-  path: string; accept: 'mine-full' | 'theirs-full'; save_to_ledger?: boolean; ledger_summary?: string; ledger_category?: LedgerCategory;
+  path: string; accept: 'mine-full' | 'theirs-full' | 'ai-merge'; save_to_ledger?: boolean; ledger_summary?: string; ledger_category?: LedgerCategory;
 }
 export interface CommitSummaryItem {
   repo_side: string; rev: number; author: string; date: string; message: string;
   changed_path_count: number; changed_paths: { path: string; action: string }[];
 }
 export interface CommitSummarySection {
-  module_name: string; priority_group: string; target_dir: string;
+  module_name: string; priority_group: string; target_dir: string; last_merged_rev?: number | null;
   commit_count: number; version_range: string; commits: CommitSummaryItem[];
 }
 export interface CommitSummaryCard {
@@ -299,18 +328,28 @@ export const api = {
   merges: (project_id: string, offset: number, limit: number) => request<MergeBatch[]>(`/merges?${query({ project_id, offset, limit })}`),
   merge: (id: string) => request<MergeDetail>(mergeBatch(id)),
   mergePreview: (id: string, run: string) => request<MergeRun>(`${mergeRun(id, run)}/preview`, 'POST'),
-  mergeExecute: (id: string, run: string, allow_dirty_workspace: boolean, auto_resolve = false) =>
-    request(`${mergeRun(id, run)}/execute`, 'POST', { allow_dirty_workspace, auto_resolve }),
+  mergeExecute: (id: string, run: string, allow_dirty_workspace: boolean, auto_resolve = false,
+    auto_commit = false, confidence_threshold = 0.80) =>
+    request(`${mergeRun(id, run)}/execute`, 'POST', { allow_dirty_workspace, auto_resolve, auto_commit, confidence_threshold }),
   mergeResolve: (id: string, run: string, body: { resolutions: MergeResolution[]; decided_by: string;
-    rebuild_atlas: boolean; bundle_ui_atlas: boolean; build_target: BuildOptions['build_target'] }) =>
+    continue_auto?: boolean; rebuild_atlas: boolean; bundle_ui_atlas: boolean; build_target: BuildOptions['build_target'] }) =>
     request(`${mergeRun(id, run)}/resolve`, 'POST', body),
   analyzeMergeConflicts: (id: string, run: string) => request<ConflictAnalysis>(`${mergeRun(id, run)}/analyze-conflicts`, 'POST'),
   verifyMergeConfig: (id: string, run: string) => request<ConfigVerification>(`${mergeRun(id, run)}/verify-config`, 'POST'),
-  mergeCommit: (id: string, run: string, body: { mergeinfo_dirs: string[]; paths: string[]; message: string; decided_by: string; auto_next?: boolean }) =>
+  mergeCommit: (id: string, run: string, body: { mergeinfo_dirs: string[]; paths: string[]; message: string; decided_by: string; auto_next?: boolean; auto_next_commit?: boolean }) =>
     request(`${mergeRun(id, run)}/commit`, 'POST', body),
   mergeAbort: (id: string, run: string) => request(`${mergeRun(id, run)}/abort`, 'POST', { remove_unversioned: true }),
+  mergeModuleRollback: (id: string, run: string, body: MergeRollback) =>
+    request<{ run_id: string; status: string }>(`${mergeRun(id, run)}/rollback`, 'POST', body),
+  mergeBatchRollback: (id: string, body: MergeRollback) =>
+    request<{ run_id: string; status: string }>(`${mergeBatch(id)}/rollback`, 'POST', body),
   mergeResume: (id: string, run: string) => request(`${mergeRun(id, run)}/resume`, 'POST'),
+  mergeContinue: (id: string, run: string) => request(`${mergeRun(id, run)}/continue`, 'POST'),
   mergeLogs: (id: string, run: string) => `/api${mergeRun(id, run)}/logs`,
+  mergeFilePreview: (id: string, run: string, path: string) =>
+    request<MergeFilePreview>(`${mergeRun(id, run)}/file-preview?${query({ path })}`),
+  mergeFilePreviewImageUrl: (id: string, run: string, path: string, side: 'current' | 'mine' | 'theirs' = 'current') =>
+    `/api${mergeRun(id, run)}/file-preview?${query({ path, raw: true, side })}`,
   mergeTranslation: (id: string, created_by: string) => request<{ id: string }>(`${mergeBatch(id)}/translation`, 'POST', { created_by }),
   ledger: (project_id: string, category: LedgerCategory | '', q: string, offset: number, limit: number) =>
     request<LedgerEntry[]>(`/ledger?${query({ project_id, ...(category ? { category } : {}), q, offset, limit })}`),

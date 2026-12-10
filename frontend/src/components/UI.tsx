@@ -8,6 +8,7 @@ const labels: Record<string, string> = {
   OPEN: '待开始', IN_PROGRESS: '处理中', PREVIEWED: '已预演', MERGING: '合并中',
   CONFLICT_REVIEW: '待处理冲突', RESOLVING: '处理中', READY_COMMIT: '待审批提交',
   COMMITTING: '提交中', COMMITTED: '已提交', ABORTED: '已回退',
+  ROLLING_BACK: '回滚中', ROLLED_BACK: '已回滚',
 };
 export function Status({ state }: { state: string }) {
   return <span className={`status status-${state.toLowerCase()}`}><i className="dot" />{labels[state] || state}</span>;

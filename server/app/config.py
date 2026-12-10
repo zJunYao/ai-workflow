@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class RunnerSettings(Model):
     base_url: AnyHttpUrl = AnyHttpUrl('http://127.0.0.1:8081')
     token: SecretStr = SecretStr('')
-    timeout_seconds: float = Field(default=3600, gt=0)
+    timeout_seconds: float = Field(default=10800, gt=0)
 
 
 class LLMSettings(Model):

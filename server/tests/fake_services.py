@@ -8,11 +8,12 @@ from PIL import Image
 
 from server.app.config import ROOT, LLMSettings, RunnerSettings, Settings
 from server.app.main import create_app
+from server.app.workflow.merge_catalog import CATALOG_BY_NAME
 
 
-def png(width=1200, height=600):
+def png(width=1200, height=600, color=(0, 90, 80, 190)):
     stream = io.BytesIO()
-    Image.new('RGBA', (width, height), (0, 90, 80, 190)).save(stream, format='PNG')
+    Image.new('RGBA', (width, height), color).save(stream, format='PNG')
     return stream.getvalue()
 
 
@@ -21,11 +22,21 @@ class FakeServices:
 
     def __init__(self, path):
         data = yaml.safe_load((ROOT / 'configs/server.example.yaml').read_text(encoding='utf-8'))
+        # 测试项目独立于部署示例；使用模拟工作副本和平台目录，不读取本机部署配置。
+        modules = [{**module, 'relative_path': CATALOG_BY_NAME[module['name']]['module_rel_path']
+                    if module['name'] != 'Texture' else 'editor/x3d_project/Texture'}
+                   for module in data['projects'][0]['export_modules_json']]
+        data['projects'] = [dict(id=project, name=project, target_lang=language,
+            trunk_local_root=str(path.parent / 'trunk'), branch_local_root=str(path.parent / project),
+            art_export_root=str(path.parent / 'art' / project), export_modules_json=modules)
+            for project, language in [('f8tw', 'zh-TW'), ('f8vn', 'vi-VN'), ('f8th', 'th-TH'), ('f8b', 'en')]]
         self.settings = Settings.model_validate(data)
         self.settings.db_path = path
         self.settings.runner = RunnerSettings(base_url='http://runner.test', token=self.token, timeout_seconds=20)
         self.settings.llm = LLMSettings(vlm_enabled=True, base_url='http://vlm.test/v1', vlm_model='mock')
         self.image = png()
+        self.image_size = (1200, 600)
+        self.other_images = {}
         self.jobs = {}
         self.keys = {}
         self.calls = []
@@ -41,7 +52,15 @@ class FakeServices:
     @staticmethod
     def pictures(module):
         return {'UISprite': ['shop/title.png', 'shop/logo.png', 'shop/unknown.png'],
-                'UITexture': ['offer/banner.png'], 'Texture': ['vfx/shine.png']}[module]
+                 'UITexture': ['offer/banner.png'], 'Texture': ['vfx/shine.png']}[module]
+
+    def picture_bytes(self, path):
+        if path == 'shop/title.png':
+            return self.image
+        if path not in self.other_images:
+            shade = len(self.other_images) + 1
+            self.other_images[path] = png(*self.image_size, color=(shade, 90, 80, 190))
+        return self.other_images[path]
 
     def runner(self, request):
         path = request.url.path
@@ -58,7 +77,8 @@ class FakeServices:
             assert set(params) == {'project_id', 'batch_code', 'module', 'rel_path', 'thumb'}
             if (params['module'], params['rel_path']) in self.removed:
                 return httpx.Response(404, json={'error': {'code': 'NOT_FOUND', 'message': '图片不存在'}})
-            return httpx.Response(200, content=self.image, headers={'Content-Type': 'image/png', 'X-Runner-Token': self.token})
+            return httpx.Response(200, content=self.picture_bytes(params['rel_path']),
+                                  headers={'Content-Type': 'image/png', 'X-Runner-Token': self.token})
         if path.startswith('/api/v1/jobs/'):
             job_id = path.split('/')[4]
             if path.endswith('/logs'):
@@ -80,7 +100,7 @@ class FakeServices:
             self.jobs[job_id] = {'status': 'FAILED', 'error': {'code': 'MOCK_FAILED', 'message': '模拟任务失败'}}
             return httpx.Response(202, json={'job_id': job_id, 'status': 'QUEUED'})
         if path == '/api/v1/export/images':
-            assert set(data) == {'project_id', 'run_ocr', 'modules'} and data['run_ocr'] is True
+            assert set(data) == {'project_id', 'run_ocr', 'modules'} and isinstance(data['run_ocr'], bool)
             versions = [int(entry['version_range']) for entry in data['modules']]
             batch = f'UI{min(versions)}-{max(versions)}'
             root = 'D:/mock/' + batch
@@ -88,11 +108,14 @@ class FakeServices:
             for module in data['modules']:
                 assert set(module) == {'name', 'version_range'}
                 name = module['name']
-                files = [{'rel_path': path, 'source_rel_path': f'source/{path}', 'width': 1200, 'height': 600,
-                          'size_bytes': len(self.image), 'md5': md5(self.image, usedforsecurity=False).hexdigest(),
-                          'ocr_text': 'OCR 活动' if path.endswith(('title.png', 'banner.png')) else ''}
-                         for path in self.pictures(name)]
-                result['modules'].append({'name': name, 'excel_path': f'{root}/{name}.xlsx', 'files': files})
+                files = []
+                for path in self.pictures(name):
+                    image = self.picture_bytes(path)
+                    files.append({'rel_path': path, 'source_rel_path': f'source/{path}',
+                                  'width': self.image_size[0], 'height': self.image_size[1],
+                                  'size_bytes': len(image), 'md5': md5(image, usedforsecurity=False).hexdigest(),
+                                  'ocr_text': 'OCR 活动' if data['run_ocr'] and path.endswith(('title.png', 'banner.png')) else ''})
+                result['modules'].append({'name': name, 'excel_path': f'{root}/{name}.xlsx' if data['run_ocr'] else None, 'files': files})
         elif path == '/api/v1/translate/export':
             assert set(data) == {'project_id'}
             result = {'excel_path': 'D:/mock/game.xlsx', 'exclude': {}}

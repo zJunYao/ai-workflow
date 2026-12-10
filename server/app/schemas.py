@@ -76,6 +76,7 @@ class BatchCreate(Model):
     version_ranges_json: dict[Name, Annotated[str, Field(min_length=1, max_length=4096)]] = Field(default_factory=dict, max_length=30)
     workflow_type: Literal['ART_AND_TEXT', 'ART_ONLY', 'TEXT_ONLY'] = 'ART_ONLY'
     created_by: Person
+    auto_package: bool = False
 
     @model_validator(mode='after')
     def versions(self):
