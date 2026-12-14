@@ -267,6 +267,12 @@ def create_app(settings: Settings | None = None, *, settings_path=None) -> FastA
 
         return submit(body, 'translate/merge-excel', key, [item.branch_local_root, item.art_export_root], merge)
 
+    @api.post('/translate/apply', tags=['文本'], status_code=202, response_model=s.Accepted, summary='应用 game.json 翻译到多语言产出文件')
+    async def translate_apply(body: s.TranslateApplyRequest, key: str | None = JobKey(None)):
+        item = project(body.project_id)
+        return submit(body, 'translate/apply', key, [item.trunk_local_root, item.branch_local_root],
+                      lambda ctx: w.translate_apply(app.state.config, item, body, svn(ctx.log), ctx), unity=True)
+
     @api.post('/filter/package', tags=['图片'], status_code=202, response_model=s.Accepted, summary='按保留清单筛图并生成外发包')
     async def filter_package(body: s.FilterRequest, key: str | None = JobKey(None)):
         item = project(body.project_id)

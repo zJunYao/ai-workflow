@@ -48,7 +48,22 @@ export type Stage = 'S0' | 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7' | 'S8'
 export type Workflow = 'ART_AND_TEXT' | 'ART_ONLY' | 'TEXT_ONLY';
 export type Bucket = 'UNCERTAIN' | 'NEED_TRANSLATE' | 'NO_TEXT_DROP';
 export type Decision = 'KEEP' | 'DROP' | 'PENDING' | 'SKIP';
-export interface Plan { project_id: string; version_ranges_json: Record<string, string>; workflow_type: Workflow; created_by: string; auto_package?: boolean }
+export type TranslateType = (typeof translateTypes)[number];
+export interface TextTranslationItem {
+  id: number; source: string; translation: string; status: 'OK' | 'FAILED'; retried: boolean; compressed?: boolean;
+  priority: 'P0' | 'P1' | 'P2'; priority_label: string;
+  qa_issues: { rule_code: string; severity: string; title: string }[];
+  reasons: string[];
+}
+export interface TextTranslationSummary {
+  total: number; translated: number; failed: number; retried_count: number; compressed_count?: number; glossary_size: number;
+  priority_counts: Record<'P0' | 'P1' | 'P2', number>;
+  items: TextTranslationItem[]; excel_rel_path: string | null; target_lang?: string;
+}
+export interface Plan {
+  project_id: string; version_ranges_json: Record<string, string>; workflow_type: Workflow; created_by: string;
+  auto_package?: boolean; auto_translate?: boolean; auto_commit_text?: boolean; translate_types_json?: TranslateType[];
+}
 export interface Batch extends Plan { id: string; batch_code: string; status: string; current_stage: Stage; created_at: string; updated_at?: string; summary_md: string }
 export interface Run {
   id: string; stage_key: Stage; attempt: number; status: string; executor_type: string;
@@ -359,6 +374,9 @@ export const api = {
   createBatch: (body: Plan) => request<CreatedBatch>('/batches', 'POST', body),
   batch: (id: string) => request<BatchDetail>(batch(id)),
   qa: (id: string) => request<QAState>(`${batch(id)}/qa`),
+  aiTranslateBatch: (id: string, body: { auto_commit_text?: boolean; translate_types?: TranslateType[];
+    retranslate_mode?: 'untranslated' | 'all' | 'verbose_only' } = {}) =>
+    request<{ stage_run_id: string; retranslate_mode?: string; count?: number | null }>(`${batch(id)}/ai-translate`, 'POST', body),
   returnReady: (id: string, body: ReturnOptions) => request(`${batch(id)}/return-ready`, 'POST', body),
   qaDecision: (id: string, body: { card_id: string; action: QAAction; decided_by: string; decision_comment?: string;
     build?: BuildOptions; paths?: string[]; message?: string }) => request(`${batch(id)}/qa/decision`, 'POST', body),

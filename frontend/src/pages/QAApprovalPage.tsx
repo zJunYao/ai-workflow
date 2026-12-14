@@ -88,7 +88,13 @@ function QAControls({ state, refresh }: { state: QAState; refresh: () => Promise
   const [person, setPerson] = useState(() => localStorage.getItem('uet.reviewer') || '');
   const [message, setMessage] = useState(scope?.message || '');
   const [paths, setPaths] = useState(() => files.filter((file) => file.commit_allowed).map((file) => file.path));
-  const [build, setBuild] = useState<BuildOptions>({ build_target: null, run_atlas_rebuild: true, run_bundle: true, translate_types: [], allow_dirty_workspace: false });
+  const [build, setBuild] = useState<BuildOptions>(() => ({
+    build_target: null,
+    run_atlas_rebuild: state.has_modules,
+    run_bundle: state.has_modules,
+    translate_types: state.translate_types_json || [],
+    allow_dirty_workspace: state.workflow_type === 'TEXT_ONLY',
+  }));
   const [confirm, setConfirm] = useState<QAAction | 'WAIVE' | 'RECOVER' | 'EXTERNAL' | null>(null);
   const [selectedIssue, setSelectedIssue] = useState<QAIssue | null>(null);
   const [preview, setPreview] = useState<QAIssue | null>(null);
@@ -151,12 +157,15 @@ function QAControls({ state, refresh }: { state: QAState; refresh: () => Promise
       </div></section>}
     {s7 && <section className="panel"><header className="panel-head"><h2>回导参数</h2></header><div className="panel-body form-stack">
       {!state.workspace_configured && <p className="notice error">当前项目未配置服务端回导工作区。</p>}
-      {!state.has_modules && <p className="muted">没有待回导图片模块。纯文本批次只合并 Excel。</p>}
+      {!state.has_modules && <p className="muted">无图片模块回导；将合并增量 Excel 到 <code>game.json</code>，并按下方勾选执行 Unity 文本应用。</p>}
       {state.has_modules && <><label>构建目标<select value={build.build_target || ''} onChange={(event) => setBuild({ ...build, build_target: event.target.value as BuildOptions['build_target'] || null })}>
         <option value="">Runner 默认</option>{['Win64', 'Android', 'iOS'].map((target) => <option key={target}>{target}</option>)}</select></label>
       <div className="qa-grid"><label className="qa-check"><input type="checkbox" checked={build.run_atlas_rebuild} onChange={(event) => setBuild({ ...build, run_atlas_rebuild: event.target.checked })} />重建图集</label>
-        <label className="qa-check"><input type="checkbox" checked={build.run_bundle} onChange={(event) => setBuild({ ...build, run_bundle: event.target.checked })} />打包资源</label></div>
-      <fieldset><legend>应用翻译类型</legend><div className="qa-grid">{translateTypes.map((type) => <label className="qa-check" key={type}><input type="checkbox" checked={build.translate_types.includes(type)} onChange={(event) => setBuild({ ...build, translate_types: event.target.checked ? [...build.translate_types, type] : build.translate_types.filter((value) => value !== type) })} />{type}</label>)}</div></fieldset></>}
+        <label className="qa-check"><input type="checkbox" checked={build.run_bundle} onChange={(event) => setBuild({ ...build, run_bundle: event.target.checked })} />打包资源</label></div></>}
+      <fieldset><legend>应用翻译类型（TRANSLATE_APPLY）</legend><div className="qa-grid">{translateTypes.map((type) => <label className="qa-check" key={type}><input type="checkbox" checked={build.translate_types.includes(type)} onChange={(event) => {
+        const conflict = type === 'Prefabs' ? 'LayoutPrefabs' : type === 'LayoutPrefabs' ? 'Prefabs' : null;
+        setBuild({ ...build, translate_types: event.target.checked ? [...build.translate_types.filter((v) => v !== conflict && v !== type), type] : build.translate_types.filter((value) => value !== type) });
+      }} />{type}</label>)}</div></fieldset>
       <label className="qa-check"><input type="checkbox" checked={build.allow_dirty_workspace} onChange={(event) => setBuild({ ...build, allow_dirty_workspace: event.target.checked })} />允许工作区已有本地改动</label>
       <div className="actions"><button className="button danger" onClick={() => ask('REJECT_TO_VENDOR')}>{decisions.REJECT_TO_VENDOR}</button><button className="button primary" disabled={blockers > 0 || !state.workspace_configured} onClick={() => ask('APPROVE_AND_IMPORT')}>{decisions.APPROVE_AND_IMPORT}</button></div>
     </div></section>}

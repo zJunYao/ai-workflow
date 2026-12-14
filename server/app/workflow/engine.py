@@ -12,7 +12,11 @@ from ..ai.translation_qa import QAError
 from ..clients.runner_client import RunnerFailure
 from ..clients.webhook import notify_approval, notify_review
 from ..db.models import ApprovalCard, Asset, Batch, QAIssue, StageRun, now, uid
+from ..schemas import VALID_TRANSLATE_TYPES
 from . import return_stages, stages
+
+
+AUTO_TEXT_REVIEWER = 'AI自动翻译'
 
 
 STAGES = {'S0': '计划确认', 'S1': '增量导出', 'S2': 'AI 初筛', 'S3': '策划审图', 'S4': '筛图打包', 'S5': '等待回传'}
@@ -164,6 +168,44 @@ class WorkflowEngine:
                         add_stage(session, batch, 'S2', 'PENDING')
                         continue
                     if stage == 'S2':
+                        if batch.workflow_type == 'TEXT_ONLY' and batch.auto_translate:
+                            text_tr = output.get('text_translation') or {}
+                            total = int(text_tr.get('total') or 0)
+                            translated = int(text_tr.get('translated') or 0)
+                            excel_rel = text_tr.get('excel_rel_path')
+                            s1_run = latest(session, batch_id, 'S1')
+                            s1_out = s1_run.output_payload if s1_run else {}
+                            if total == 0:
+                                s3 = add_stage(session, batch, 'S3', 'SUCCEEDED')
+                                s3.output_payload = {'decision': 'AUTO_TEXT_NO_NEW_ITEMS',
+                                                     'message': '本次增量导出无新增待翻译文本，流程已自动完成。'}
+                                batch.status = 'COMPLETED'
+                                batch.summary_md = (
+                                    f'# {batch.project_id} / {batch.batch_code} 文本翻译交付\n\n'
+                                    '- 本次增量导出共 **0** 条新增待翻译文本，无需翻译或提交 SVN。'
+                                )
+                                self.log(run['id'], '无新增待翻译文本，批次自动完成。')
+                                return
+                            s3 = add_stage(session, batch, 'S3', 'SUCCEEDED')
+                            s3.output_payload = {'decision': 'AUTO_TEXT_TRANSLATED',
+                                                 'message': f'AI 已翻译 {translated}/{total} 条增量文本。'}
+                            s4 = add_stage(session, batch, 'S4', 'SUCCEEDED', {'keep_by_module': {}, 'no_images': True})
+                            s4.output_payload = {'modules': {}}
+                            s5 = add_stage(session, batch, 'S5', 'SUCCEEDED')
+                            s5.output_payload = {'batch_path': s1_out.get('batch_path'), 'text': s1_out.get('text'),
+                                                 'packages': {}, 'no_images': True, 'ai_excel_rel_path': excel_rel}
+                            if excel_rel:
+                                add_stage(session, batch, 'S6', 'PENDING', {
+                                    'return': {'mode': 'strict', 'svn_update_first': False,
+                                               'text_excel_path': excel_rel, 'mask_lua_path': None,
+                                               'run_vlm_qa': False},
+                                    'package_id': s4.id, 'auto_text_pipeline': True,
+                                })
+                                self.log(run['id'], f'已生成增量译文表 {excel_rel}，自动进入 S6 红线质检。')
+                                continue
+                            batch.status = 'WAITING_EXTERNAL'
+                            self.log(run['id'], 'AI 翻译未产出有效译文（0 条成功），已暂停在 S5 等待人工处理。')
+                            return
                         if batch.auto_package and batch.workflow_type != 'TEXT_ONLY':
                             message = approve_triage_automatically(session, batch, output['prefilled'])
                             self.log(run['id'], message)
@@ -186,8 +228,58 @@ class WorkflowEngine:
                         batch.status = 'WAITING_EXTERNAL'
                     elif stage == 'S6':
                         session.add_all(QAIssue(batch_id=batch_id, stage_run_id=current.id, **issue) for issue in issues)
+                        if (batch.workflow_type == 'TEXT_ONLY' and batch.auto_commit_text
+                                and run['input_payload'].get('auto_text_pipeline')):
+                            blockers = sum(1 for item in issues if item['severity'] == 'BLOCKER')
+                            s2_run = latest(session, batch_id, 'S2')
+                            failed_tr = int((((s2_run.output_payload if s2_run else {}).get('text_translation') or {}).get('failed')) or 0)
+                            if blockers == 0 and failed_tr == 0:
+                                plan, reason = build_auto_text_import_plan(self, session, batch, current)
+                                if plan:
+                                    summary = f'AI 增量文本质检 0 阻断且全部翻译成功（警告 {len(issues)} 条），自动进入 S8 合表与应用。'
+                                    s7 = add_stage(session, batch, 'S7', 'SUCCEEDED', {'qa_id': current.id})
+                                    s7.output_payload = {'decision': 'AUTO_APPROVE_TEXT_COMMIT', 'message': summary}
+                                    session.add(ApprovalCard(
+                                        batch_id=batch_id, stage_run_id=s7.id, card_type='QA_GATE_DECISION',
+                                        assignee_role='DEV', title='AI 自动质检放行', status='APPROVED',
+                                        payload_json={'qa_id': current.id, 'checked': output['checked'],
+                                                      'pending_next_batch': output['pending_next_batch']},
+                                        decided_by=AUTO_TEXT_REVIEWER, decided_at=s7.finished_at,
+                                        decision_action='AUTO_APPROVE_TEXT_COMMIT', decision_comment=summary,
+                                    ))
+                                    add_stage(session, batch, 'S8', 'PENDING', plan)
+                                    self.log(run['id'], summary)
+                                    continue
+                                self.log(run['id'], f'无法自动进入 S8（{reason}），转交人工质检审批。')
+                            else:
+                                self.log(run['id'], f'存在阻断项（{blockers}）或翻译失败项（{failed_tr}），暂停在 S7 等待人工质检审批。')
                         qa_card(session, batch, 'S7', current.id, output)
                     elif stage == 'S8':
+                        if (batch.workflow_type == 'TEXT_ONLY' and batch.auto_commit_text
+                                and run['input_payload'].get('auto_text_commit')):
+                            paths = [entry['path'] for entry in output['files'] if entry['commit_allowed']]
+                            summary = f'AI 自动翻译完成回导，自动提交 {len(paths)} 个本地化文件。'
+                            s9 = add_stage(session, batch, 'S9', 'SUCCEEDED', {'import_id': current.id})
+                            s9.output_payload = {'decision': 'AUTO_COMMIT_TEXT', 'message': summary, 'paths': paths}
+                            session.add(ApprovalCard(
+                                batch_id=batch_id, stage_run_id=s9.id, card_type='COMMIT_CONFIRM',
+                                assignee_role='DEV', title='AI 自动确认 SVN 提交', status='APPROVED',
+                                payload_json={key: output[key] for key in (
+                                    'backup_id', 'files', 'message',
+                                    'skipped_not_in_branch', 'skipped_over_limit', 'unity',
+                                )},
+                                decided_by=AUTO_TEXT_REVIEWER, decided_at=s9.finished_at,
+                                decision_action='AUTO_COMMIT_TEXT', decision_comment=summary,
+                            ))
+                            add_stage(session, batch, 'S10', 'PENDING', {
+                                'paths': paths, 'message': output['message'], 'decided_by': AUTO_TEXT_REVIEWER,
+                                'changes': output['changes'], 'status_paths': run['input_payload']['status_paths'],
+                                'pending_count': len(run['input_payload'].get('pending_next_batch', [])),
+                                'skipped_not_in_branch': output.get('skipped_not_in_branch', []),
+                                'skipped_over_limit': output.get('skipped_over_limit', []),
+                            })
+                            self.log(run['id'], summary)
+                            continue
                         review = add_stage(session, batch, 'S9', 'WAITING_HUMAN', {'import_id': current.id})
                         session.add(ApprovalCard(batch_id=batch_id, stage_run_id=review.id, card_type='COMMIT_CONFIRM',
                                                  assignee_role='DEV', title='确认 SVN 提交', payload_json={
@@ -223,6 +315,67 @@ class WorkflowEngine:
                         current.status, current.finished_at, current.error_message = 'FAILED', now(), message
                         batch.status = 'FAILED'
                 return
+
+
+def default_translate_types(workspace, configured):
+    if configured:
+        return list(configured)
+    if not workspace or not workspace.status_paths:
+        return []
+    config_file = workspace.branch_root / workspace.unity_path / 'Translated' / 'Scripts' / 'config.json'
+    if not config_file.is_file():
+        return []
+    try:
+        patterns = json.loads(config_file.read_text(encoding='utf-8-sig')).get('TranslatePatterns') or {}
+    except (OSError, ValueError):
+        return []
+    if not isinstance(patterns, dict):
+        return []
+    selected = [key for key in patterns if key in VALID_TRANSLATE_TYPES]
+    if 'Prefabs' in selected and 'LayoutPrefabs' in selected:
+        selected = [key for key in selected if key != 'LayoutPrefabs']
+    return selected
+
+
+def build_auto_text_import_plan(workflow, session, batch, source):
+    workspace = workflow.settings.qa_workspaces.get(batch.project_id)
+    if not workspace:
+        return None, '未配置此项目的 qa_workspaces'
+    occupied = session.scalars(select(Batch).where(
+        Batch.id != batch.id,
+        Batch.current_stage.in_(['S8', 'S9', 'S10']),
+        Batch.status != 'COMPLETED',
+    ))
+    for other in occupied:
+        other_workspace = workflow.settings.qa_workspaces.get(other.project_id)
+        if other.project_id == batch.project_id or (
+            other_workspace and other_workspace.branch_root.resolve() == workspace.branch_root.resolve()
+        ):
+            return None, f'同一工作区已有批次 {other.batch_code} 占用'
+    translate_types = default_translate_types(workspace, batch.translate_types_json)
+    if translate_types and not workspace.status_paths:
+        translate_types = []
+    scope = list(dict.fromkeys([f'{workspace.unity_path}/Translated/Scripts', *workspace.status_paths]))
+    return {
+        'qa_id': source.id,
+        'return': source.input_payload['return'],
+        'build': {
+            'build_target': None,
+            'run_atlas_rebuild': False,
+            'run_bundle': False,
+            'translate_types': translate_types,
+            'allow_dirty_workspace': True,
+        },
+        'modules': [],
+        'status_paths': scope,
+        'game_json': f'{workspace.unity_path}/Translated/Scripts/game.json',
+        'allow_exported_game_json': True,
+        'auto_text_commit': True,
+        'text_checksums': source.output_payload['text_checksums'],
+        'image_checksums': {},
+        'expected': [],
+        'pending_next_batch': [],
+    }, ''
 
 
 def qa_card(session, batch, stage, source_id, output):

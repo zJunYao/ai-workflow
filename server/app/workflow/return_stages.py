@@ -90,14 +90,24 @@ async def import_build(engine, run, batch):
     outputs = read_output(engine, run)
     mode, modules = payload['return']['mode'], payload['modules']
     scope = payload['status_paths']
+    allow_exported = bool(payload.get('allow_exported_game_json'))
+    exported_allowed_paths = {
+        payload['game_json'],
+        f'{workspace.unity_path}/Translated/Scripts/versions.json',
+        f'{workspace.unity_path}/Translated/Scripts/game.xlsx',
+    } if allow_exported else set()
     if 'baseline' not in outputs:
         # 忽略外部变化之前先保留整份状态；重启恢复时不重新取基线。
         baseline = await status(engine, workspace, project, scope)
-        if any(row['entry']['status'] in {'C', '~', '!'} for row in baseline.values()):
-            raise QAError('工作区含冲突或缺失，不能回导。')
+        bad_entries = [(path, row['entry']['status']) for path, row in baseline.items()
+                       if row['entry']['status'] in {'C', '~', '!'}]
+        if bad_entries:
+            preview = '、'.join(f'[{st}] {path}' for path, st in bad_entries[:5])
+            more = f' 等共 {len(bad_entries)} 项' if len(bad_entries) > 5 else ''
+            raise QAError(f'工作区含冲突或缺失，不能回导：{preview}{more}。')
         if baseline and not payload['build']['allow_dirty_workspace']:
             raise QAError('工作区已有改动，请先处理本地变更或确认允许脏工作区。')
-        if payload['game_json'] in baseline:
+        if payload['game_json'] in baseline and not allow_exported:
             raise QAError('game.json 已有本地改动，不能安全合并或回滚。')
         for field, limit in [('text_excel_path', 24 * 1024**2), ('mask_lua_path', 8 * 1024**2)]:
             if path := payload['return'].get(field):
@@ -155,10 +165,18 @@ async def import_build(engine, run, batch):
                 record(engine, run, backup_id=exc.result['backup_id'])
             raise
         record(engine, run, backup_id=result['backup_id'])
+    elif payload['build'].get('translate_types'):
+        apply_result = await engine.runner_job(run, 'apply-text', 'translate/apply', {
+            'project_id': project,
+            'translate_types': payload['build']['translate_types'],
+            'build_target': payload['build'].get('build_target'),
+            'allow_dirty_workspace': True,
+        })
+        result['unity'] = apply_result.get('unity', [])
     changes = await status(engine, workspace, project, scope)
-    if any(changes.get(path) != value for path, value in baseline.items()):
+    if any(changes.get(path) != value for path, value in baseline.items() if path not in exported_allowed_paths):
         raise QAError('回导前已有的改动发生变化，暂停提交审批，请核对工作区。')
-    files = [{**value['entry'], 'commit_allowed': path not in baseline and commit_ready(value)}
+    files = [{**value['entry'], 'commit_allowed': (path not in baseline or path in exported_allowed_paths) and commit_ready(value)}
              for path, value in sorted(changes.items())]
     return {**result, 'merge': merged, 'changes': changes, 'files': files,
             'message': f"[前端][本地化] 合入 {project} {batch['batch_code']} 翻译资源"}
@@ -196,31 +214,99 @@ async def revert(engine, run, batch):
     return {'backup_id': backup_id, 'baseline_restored': True}
 
 
+def _scope_label(prefix: str) -> str:
+    low = prefix.strip('/').lower()
+    if low.endswith('/translated/scripts') or low == 'translated/scripts':
+        return 'Scripts'
+    if 'lua_source' in low or low.endswith('/lua') or low == 'lua':
+        return 'Lua'
+    if low.endswith('/server') or '/translated/server' in low:
+        return 'Server'
+    if 'uiprefab' in low or 'prefabs' in low:
+        return 'Prefabs'
+    if 'managertool' in low:
+        return 'ManagerTool'
+    if 'center' in low:
+        return 'Center'
+    return prefix.strip('/').rsplit('/', 1)[-1] or 'root'
+
+
+def _group_commit_paths(paths: list[str], status_paths: list[str]) -> list[tuple[str, str, list[str]]]:
+    ordered_prefixes = list(dict.fromkeys(p.strip('/') for p in status_paths if p and p.strip('/')))
+    match_order = sorted(ordered_prefixes, key=len, reverse=True)
+    buckets: dict[str, list[str]] = {}
+    for path in paths:
+        matched = next((prefix for prefix in match_order if path == prefix or path.startswith(prefix + '/')), None)
+        if matched is None:
+            matched = path.rsplit('/', 1)[0] if '/' in path else ''
+        buckets.setdefault(matched, []).append(path)
+    result: list[tuple[str, str, list[str]]] = []
+    for prefix in ordered_prefixes:
+        if prefix in buckets:
+            result.append((prefix, _scope_label(prefix), buckets.pop(prefix)))
+    for prefix, items in buckets.items():
+        result.append((prefix, _scope_label(prefix), items))
+    return result
+
+
 async def commit(engine, run, batch):
     payload, project = run['input_payload'], batch['project_id']
     workspace = engine.settings.qa_workspaces[project]
-    if 'commit' not in read_output(engine, run).get('runner_jobs', {}):
+    existing_jobs = read_output(engine, run).get('runner_jobs', {})
+    if not any(slot == 'commit' or slot.startswith('commit-') for slot in existing_jobs):
         current = await status(engine, workspace, project, payload['status_paths'])
         if current != payload['changes']:
             raise QAError('工作区在提交审批后发生变化，未提交。')
         if any(not commit_ready(current[path]) for path in payload['paths']):
             raise QAError('提交清单含有不符合条件的文件。')
-    result = {'revision': None, 'paths': []}
+    result = {'revision': None, 'paths': [], 'commits': []}
     if payload['paths']:
-        result = await engine.runner_job(run, 'commit', 'svn/commit', {
-            'project_id': project, 'paths': payload['paths'], 'message': payload['message'],
-        })
-        if set(result['paths']) != set(payload['paths']) or not result.get('revision'):
-            raise QAError('Runner 未确认完整提交版本号，请人工核对 SVN。')
+        groups = _group_commit_paths(payload['paths'], payload['status_paths'])
+        if len(groups) <= 1:
+            single = await engine.runner_job(run, 'commit', 'svn/commit', {
+                'project_id': project, 'paths': payload['paths'], 'message': payload['message'],
+            })
+            if set(single['paths']) != set(payload['paths']) or not single.get('revision'):
+                raise QAError('Runner 未确认完整提交版本号，请人工核对 SVN。')
+            prefix, label, _ = groups[0]
+            result = {
+                **single,
+                'commits': [{'label': label, 'scope': prefix, 'revision': single['revision'], 'paths': single['paths']}],
+            }
+        else:
+            commits = []
+            committed_paths = []
+            for index, (prefix, label, group_paths) in enumerate(groups, 1):
+                group_msg = f"{payload['message']} [{label}]"
+                part = await engine.runner_job(run, f'commit-{index}', 'svn/commit', {
+                    'project_id': project, 'paths': group_paths, 'message': group_msg,
+                })
+                if set(part['paths']) != set(group_paths) or not part.get('revision'):
+                    raise QAError(f'Runner 未确认目录 [{label}] 的完整提交版本号，请人工核对 SVN。')
+                engine.log(run['id'], f"分目录提交完成 [{label}]（{len(part['paths'])} 项）→ r{part['revision']}")
+                commits.append({'label': label, 'scope': prefix, 'revision': part['revision'], 'paths': part['paths']})
+                committed_paths.extend(part['paths'])
+            result = {'revision': commits[-1]['revision'], 'paths': committed_paths, 'commits': commits}
     untouched = sorted(set(payload['changes']) - set(payload['paths']))
 
     def line(value):
         return re.sub(r'[\r\n]+', ' ', value).replace('`', "'")
 
+    if len(result['commits']) > 1:
+        version_text = '、'.join(f"{item['label']}: r{item['revision']}" for item in result['commits'])
+    elif result['revision']:
+        version_text = 'r' + str(result['revision'])
+    else:
+        version_text = '无待提交文件'
+
     summary = [f"# {batch['project_id']} / {batch['batch_code']} 本地化交付", '',
-               f"- SVN 版本：{'r' + str(result['revision']) if result['revision'] else '无待提交文件'}",
+               f'- SVN 版本：{version_text}',
                f"- 审批人：{line(payload['decided_by'])}", f"- 已提交文件：{len(result['paths'])} 项",
                f"- 未纳入本次提交：{len(untouched)} 项", f"- 待下批回传：{payload['pending_count']} 张"]
+    if len(result['commits']) > 1:
+        summary.extend(['', '## 分目录提交明细',
+                        *[f"- `{line(item['label'])}`（`{line(item['scope'])}`）：r{item['revision']}，{len(item['paths'])} 项"
+                          for item in result['commits']]])
     for title, items in [('已提交文件', result['paths']), ('未纳入提交', untouched),
                          ('分支缺失，已跳过', payload['skipped_not_in_branch']), ('超过体积限制，已跳过', payload['skipped_over_limit'])]:
         if items:

@@ -1,13 +1,95 @@
-import { ArrowLeft, ArrowRight, RotateCcw, Terminal } from 'lucide-react';
+import { ArrowLeft, ArrowRight, RotateCcw, Search, Sparkles, Terminal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { api, BatchDetail, Run, Stage } from '../api/client';
+import { api, BatchDetail, Run, Stage, TextTranslationSummary } from '../api/client';
 import { useWorkspace } from '../components/Layout';
-import { PipelineStepper, stageNames } from '../components/PipelineStepper';
+import { PipelineStepper, stageLabel } from '../components/PipelineStepper';
 import { errorText, Modal, Status } from '../components/UI';
 import { workflowNames } from '../components/ActionCard';
 import { CopyText } from '../components/CopyText';
 import { DeliveryReport, ReturnForm } from './QAApprovalPage';
+
+function TextTranslationPanel({ data, canRetranslate, busy, autoCommit, onAutoCommitChange, onRetranslate }: {
+  data: TextTranslationSummary;
+  canRetranslate: boolean;
+  busy: boolean;
+  autoCommit: boolean;
+  onAutoCommitChange: (value: boolean) => void;
+  onRetranslate: (mode: 'all' | 'verbose_only') => void;
+}) {
+  const [filter, setFilter] = useState<'ALL' | 'P0' | 'P1' | 'P2'>('ALL');
+  const [queryText, setQueryText] = useState('');
+  const [limit, setLimit] = useState(100);
+  const q = queryText.trim().toLowerCase();
+  const filtered = data.items.filter((item) => {
+    if (filter !== 'ALL' && item.priority !== filter) return false;
+    if (q && !item.source.toLowerCase().includes(q) && !item.translation.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const shown = filtered.slice(0, limit);
+  const badgeStyle = (priority: 'P0' | 'P1' | 'P2') => ({
+    display: 'inline-block', padding: '2px 8px', borderRadius: 999, fontSize: 12, fontWeight: 600,
+    background: priority === 'P0' ? '#fee2e2' : priority === 'P1' ? '#fef3c7' : '#dcfce7',
+    color: priority === 'P0' ? '#991b1b' : priority === 'P1' ? '#92400e' : '#166534',
+  });
+
+  return <section className="panel">
+    <header className="panel-head">
+      <div>
+        <p className="eyebrow">AI 增量文本翻译审查</p>
+        <h2>共 {data.total} 条新增文本 · 成功 {data.translated} / 失败 {data.failed}</h2>
+      </div>
+      <div className="muted" style={{ fontSize: 13 }}>
+        术语库：{data.glossary_size.toLocaleString()} 条 · 重试修复：{data.retried_count} 条 · 二次精简：{data.compressed_count || 0} 条
+        {data.excel_rel_path && <> · 增量表：<code>{data.excel_rel_path}</code></>}
+      </div>
+    </header>
+    <div className="panel-body form-stack">
+      {canRetranslate && data.items.length > 0 && <div className="notice between" style={{ flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <strong><Sparkles size={14} style={{ verticalAlign: '-2px', marginRight: 5 }} />一键重翻本批文本（采用「先保语义 → 再压缩精简」策略）</strong>
+          <label className="qa-check" style={{ marginTop: 4 }}>
+            <input type="checkbox" checked={autoCommit} onChange={(e) => onAutoCommitChange(e.target.checked)} />
+            <span>质检 0 阻断时自动覆盖写入 <code>game.json</code>、执行 Unity 应用翻译并提交 SVN</span>
+          </label>
+        </div>
+        <div className="actions">
+          <button type="button" className="button small" disabled={busy} onClick={() => onRetranslate('verbose_only')}>仅重翻偏长条目</button>
+          <button type="button" className="button small primary" disabled={busy} onClick={() => onRetranslate('all')}>整批重新 AI 翻译</button>
+        </div>
+      </div>}
+      <div className="between" style={{ flexWrap: 'wrap', gap: 10 }}>
+        <div className="actions" style={{ flexWrap: 'wrap' }}>
+          <button type="button" className={`button small ${filter === 'ALL' ? 'primary' : ''}`} onClick={() => setFilter('ALL')}>全部 ({data.items.length})</button>
+          <button type="button" className={`button small ${filter === 'P0' ? 'primary' : ''}`} onClick={() => setFilter('P0')}>P0 需重点复核 ({data.priority_counts.P0 || 0})</button>
+          <button type="button" className={`button small ${filter === 'P1' ? 'primary' : ''}`} onClick={() => setFilter('P1')}>P1 建议抽检 ({data.priority_counts.P1 || 0})</button>
+          <button type="button" className={`button small ${filter === 'P2' ? 'primary' : ''}`} onClick={() => setFilter('P2')}>P2 常规通过 ({data.priority_counts.P2 || 0})</button>
+        </div>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0 }}>
+          <Search size={15} />
+          <input type="search" placeholder="搜索原文或译文…" value={queryText} onChange={(e) => { setQueryText(e.target.value); setLimit(100); }} style={{ minWidth: 220 }} />
+        </label>
+      </div>
+      {!shown.length ? <p className="muted">{data.total === 0 ? '本次增量导出无新增待翻译文本。' : '当前筛选条件下没有匹配的文本条目。'}</p>
+        : <div className="table-scroll">
+          <table>
+            <thead><tr><th style={{ width: 96 }}>优先级</th><th style={{ width: '40%' }}>中文原文</th><th style={{ width: '40%' }}>AI 译文 ({data.target_lang || '目标语言'})</th><th>质检提示</th></tr></thead>
+            <tbody>{shown.map((item) => <tr key={item.id}>
+              <td><span style={badgeStyle(item.priority)}>{item.priority} {item.priority_label}</span></td>
+              <td style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{item.source}</td>
+              <td style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{item.translation || <em className="muted">（未生成译文）</em>}</td>
+              <td style={{ fontSize: 12 }}>
+                {item.reasons.length ? item.reasons.map((r, i) => <div key={i}>{r}</div>) : <span className="muted">红线通过</span>}
+              </td>
+            </tr>)}</tbody>
+          </table>
+        </div>}
+      {filtered.length > shown.length && <div className="actions">
+        <button type="button" className="button small" onClick={() => setLimit((n) => n + 200)}>加载更多（已显示 {shown.length} / {filtered.length}）</button>
+      </div>}
+    </div>
+  </section>;
+}
 
 function LiveLogs({ batch, run, onDone }: { batch: string; run: Run; onDone: () => void }) {
   const [lines, setLines] = useState<{ at: string; message: string }[]>([]);
@@ -33,7 +115,7 @@ function LiveLogs({ batch, run, onDone }: { batch: string; run: Run; onDone: () 
 }
 
 function Outputs({ run }: { run: Run }) {
-  const { runner_jobs: _jobs, ...output } = run.output_payload;
+  const { runner_jobs: _jobs, text_translation: _tr, ...output } = run.output_payload;
   if (!Object.keys(output).length) return null;
   const files: { label: string; path: string }[] = [];
   function collect(value: unknown, trail: string[]) {
@@ -61,6 +143,7 @@ function Pipeline({ id }: { id: string }) {
   const [attempt, setAttempt] = useState('');
   const [confirm, setConfirm] = useState<'approve' | 'rerun' | null>(null);
   const [person, setPerson] = useState(() => localStorage.getItem('uet.reviewer') || '');
+  const [autoCommitTrigger, setAutoCommitTrigger] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   function load() { return api.batch(id).then(setBatch).catch((err) => setError(errorText(err))); }
@@ -83,7 +166,21 @@ function Pipeline({ id }: { id: string }) {
   const packaging = batch.stage_runs.some((row) => row.stage_key === 'S4');
   const hasQA = batch.stage_runs.some((row) => row.stage_key === 'S6');
   const rerunnable = run && !hasQA && Number(stage.slice(1)) <= Number(batch.current_stage.slice(1)) && batch.status !== 'RUNNING' && (stage === 'S4' || (!packaging && ['S1', 'S2'].includes(stage)));
-  const order = Number(stage.slice(1));
+  const isTextOnly = batch.workflow_type === 'TEXT_ONLY';
+  const s2Runs = batch.stage_runs.filter((row) => row.stage_key === 'S2');
+  const latestS2 = [...s2Runs].reverse().find((row) => {
+    const tr = row.output_payload?.text_translation as TextTranslationSummary | undefined;
+    return Boolean(tr && tr.items && tr.items.length > 0);
+  }) || s2Runs.at(-1);
+  const textTranslation = (latestS2?.output_payload?.text_translation as TextTranslationSummary | undefined) || null;
+  const hasTranslatedItems = Boolean(textTranslation && textTranslation.items.length > 0);
+  const canTriggerAiTranslate = isTextOnly && !hasTranslatedItems
+    && batch.stage_runs.some((row) => row.stage_key === 'S1' && row.status === 'SUCCEEDED')
+    && ((batch.current_stage === 'S5' && batch.status === 'WAITING_EXTERNAL')
+      || (batch.current_stage === 'S3' && batch.status === 'WAITING_APPROVAL')
+      || (batch.current_stage === 'S2' && batch.status === 'FAILED')
+      || (batch.current_stage === 'S6' && batch.status === 'FAILED'));
+
   async function execute() {
     if (!batch) return;
     setBusy(true); setError('');
@@ -94,7 +191,16 @@ function Pipeline({ id }: { id: string }) {
       setAttempt(''); setSelected(null); setConfirm(null); await load();
     } catch (err) { setError(errorText(err)); } finally { setBusy(false); }
   }
-  const isTextOnly = batch.workflow_type === 'TEXT_ONLY';
+
+  async function triggerAiTranslate(retranslate_mode: 'untranslated' | 'all' | 'verbose_only' = 'untranslated') {
+    setBusy(true); setError('');
+    try {
+      await api.aiTranslateBatch(id, { auto_commit_text: autoCommitTrigger, retranslate_mode });
+      setSelected(null);
+      await load();
+    } catch (err) { setError(errorText(err)); } finally { setBusy(false); }
+  }
+
   const noDeliveryImages = batch.stage_runs.filter((row) => row.stage_key === 'S5').at(-1)?.output_payload.no_images === true;
   return <><Link to={isTextOnly ? '/workflows/text' : '/workflows/art'} className="breadcrumb"><ArrowLeft size={16} />{isTextOnly ? '文本翻译' : '图片翻译'}</Link><header className="page-head"><div>
     <p className="eyebrow">{isTextOnly ? '文本翻译进度' : '图片翻译进度'}</p><h1>{batch.batch_code}</h1><p className="muted">{batch.project_id} · {workflowNames[batch.workflow_type]} · 发起人：{batch.created_by}</p>
@@ -103,11 +209,30 @@ function Pipeline({ id }: { id: string }) {
     <section className="panel step-panel"><PipelineStepper runs={batch.stage_runs} current={batch.current_stage} selected={stage} workflowType={batch.workflow_type} onSelect={(value) => { setSelected(value === batch.current_stage ? null : value); setAttempt(''); }} /></section>
     {batch.current_stage === 'S0' && batch.approval_card && <section className="notice between"><div><strong>导出计划待确认</strong><p>确认后会在 Runner 上开始导出。</p></div><button className="button primary" onClick={() => setConfirm('approve')}>确认并开始导出 <ArrowRight size={16} /></button></section>}
     {!isTextOnly && batch.current_stage === 'S3' && batch.status === 'WAITING_APPROVAL' && <section className="notice between"><div><strong>策划审核待处理</strong><p>请审阅 AI 分类与文案，再确认筛图打包。</p></div><Link className="button primary" to={`/batches/${id}/triage`}>进入图文审核 <ArrowRight size={16} /></Link></section>}
-    {batch.current_stage === 'S5' && <section className="notice between"><div><strong>外发产物已生成，等待回传</strong><p>{noDeliveryImages ? '无待翻译图片，仅需回传 game.xlsx。' : '输出文件位于 Runner 构建机，路径见下方阶段输出。'}</p></div>{!isTextOnly && <Link className="button" to={`/batches/${id}/triage`}>查看审核结果 <ArrowRight size={16} /></Link>}</section>}
+    {canTriggerAiTranslate && <section className="notice between" style={{ flexWrap: 'wrap', gap: 12 }}>
+      <div>
+        <strong><Sparkles size={15} style={{ verticalAlign: '-2px', marginRight: 6 }} />可用 AI 自动翻译增量文本</strong>
+        <p>自动扫描空白译文行，结合项目 <code>game.json</code> 术语库批量翻译并过红线质检。</p>
+        <label className="qa-check" style={{ marginTop: 6 }}>
+          <input type="checkbox" checked={autoCommitTrigger} onChange={(e) => setAutoCommitTrigger(e.target.checked)} />
+          <span>质检 0 阻断时自动合表应用并提交 SVN</span>
+        </label>
+      </div>
+      <button className="button primary" disabled={busy} onClick={() => void triggerAiTranslate()}>{busy ? '正在启动 AI 翻译…' : '一键 AI 自动翻译'} <ArrowRight size={16} /></button>
+    </section>}
+    {batch.current_stage === 'S5' && <section className="notice between"><div><strong>外发产物已生成，等待回传</strong><p>{noDeliveryImages ? '无待翻译图片，可直接点击上方 AI 自动翻译，或手动回传 game.xlsx。' : '输出文件位于 Runner 构建机，路径见下方阶段输出。'}</p></div>{!isTextOnly && <Link className="button" to={`/batches/${id}/triage`}>查看审核结果 <ArrowRight size={16} /></Link>}</section>}
     {(batch.current_stage === 'S5' || batch.current_stage === 'S6' && batch.status === 'FAILED') && <ReturnForm id={id} textOnly={isTextOnly || noDeliveryImages} onStart={() => { setSelected(null); void load(); }} />}
     {hasQA && <section className="notice between"><strong>回流质检、提交审批与交付</strong><Link className="button" to={`/batches/${id}/qa`}>质检与审批中心 <ArrowRight size={16} /></Link></section>}
     {batch.current_stage === 'S4' && batch.status === 'FAILED' && <Link className="button" to={`/batches/${id}/triage`}>检查审核结果 <ArrowRight size={16} /></Link>}
-    <section className="panel"><header className="panel-head"><div><p className="eyebrow">{stage}</p><h2>{stageNames[order]}</h2></div><div className="actions">
+    {textTranslation && <TextTranslationPanel
+      data={textTranslation}
+      canRetranslate={isTextOnly && batch.status !== 'RUNNING'}
+      busy={busy}
+      autoCommit={autoCommitTrigger}
+      onAutoCommitChange={setAutoCommitTrigger}
+      onRetranslate={(mode) => void triggerAiTranslate(mode)}
+    />}
+    <section className="panel"><header className="panel-head"><div><p className="eyebrow">{stage}</p><h2>{stageLabel(stage, batch.workflow_type)}</h2></div><div className="actions">
       {runs.length > 1 && <select aria-label="执行记录" value={attempt} onChange={(event) => setAttempt(event.target.value)}><option value="">最新一次</option>{runs.map((item) => <option value={item.id} key={item.id}>第 {item.attempt} 次</option>)}</select>}
       {rerunnable && <button className="button" onClick={() => setConfirm('rerun')}><RotateCcw size={16} />从此节点重跑</button>}</div></header>
       <div className="panel-body">{stage === 'S0' && <dl className="version-list">{Object.entries(batch.version_ranges_json).map(([module, version]) => <div key={module}><dt>{module}</dt><dd>{version}</dd></div>)}</dl>}
@@ -118,7 +243,7 @@ function Pipeline({ id }: { id: string }) {
         <Outputs run={run} /></> : <p className="muted">此阶段尚未执行。</p>}</div>
     </section>
     {batch.summary_md && <DeliveryReport value={batch.summary_md} />}
-    {confirm && <Modal title={confirm === 'approve' ? '确认执行导出计划' : `重跑 ${stage} · ${stageNames[order]}`} close={() => setConfirm(null)}><form className="form-stack" onSubmit={(event) => { event.preventDefault(); void execute(); }}>
+    {confirm && <Modal title={confirm === 'approve' ? '确认执行导出计划' : `重跑 ${stage} · ${stageLabel(stage, batch.workflow_type)}`} close={() => setConfirm(null)}><form className="form-stack" onSubmit={(event) => { event.preventDefault(); void execute(); }}>
       {confirm === 'approve' ? <label>确认人<input required maxLength={80} value={person} onChange={(event) => setPerson(event.target.value)} /></label> : <p className="muted">新执行会保留此前记录和人工审核结果。重跑筛图时使用当前审核清单。</p>}
       {error && <p role="alert" className="notice error">{error}</p>}<div className="actions"><button type="button" className="button" disabled={busy} onClick={() => setConfirm(null)}>取消</button><button className="button primary" disabled={busy}>确认执行</button></div>
     </form></Modal>}

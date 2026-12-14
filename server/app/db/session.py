@@ -32,8 +32,14 @@ class Database:
                 if name not in columns:
                     connection.exec_driver_sql(f'ALTER TABLE merge_module_runs ADD COLUMN {name} {definition}')
             batch_columns = {row[1] for row in connection.exec_driver_sql('PRAGMA table_info(release_batches)')}
-            if 'auto_package' not in batch_columns:
-                connection.exec_driver_sql('ALTER TABLE release_batches ADD COLUMN auto_package BOOLEAN NOT NULL DEFAULT 0')
+            for name, definition in {
+                'auto_package': 'BOOLEAN NOT NULL DEFAULT 0',
+                'auto_translate': 'BOOLEAN NOT NULL DEFAULT 0',
+                'auto_commit_text': 'BOOLEAN NOT NULL DEFAULT 0',
+                'translate_types_json': "JSON NOT NULL DEFAULT '[]'",
+            }.items():
+                if name not in batch_columns:
+                    connection.exec_driver_sql(f'ALTER TABLE release_batches ADD COLUMN {name} {definition}')
         self.read = sessionmaker(self.engine, expire_on_commit=False)
 
     @contextmanager

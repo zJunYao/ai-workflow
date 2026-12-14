@@ -114,6 +114,51 @@ def translate_export(settings: Settings, project: Project, ctx: JobContext) -> d
             'incremental_count': count, 'unity': result}
 
 
+def translate_apply(settings: Settings, project: Project, request, svn: SvnCli, ctx: JobContext) -> dict:
+    root = project.branch_local_root
+    unity_project = project.unity_project
+    exe = settings.unity_exe(project)
+    unity_batch.preflight(unity_project, exe)
+    unity_batch.check_translate_tool(unity_project, 'TRANSLATE_APPLY')
+    patterns = translation_config(project)
+    scopes = {project.scripts}
+    output_targets = {project.scripts}
+    for name, pattern in patterns.items():
+        if name not in request.translate_types:
+            continue
+        for field in ('Output', 'Source'):
+            target = Path(pattern[field])
+            if target.is_relative_to(root):
+                resolved = target if target.is_dir() else target.parent
+                scopes.add(resolved)
+                if field == 'Output':
+                    output_targets.add(resolved)
+    scopes = sorted(path for path in scopes if path.is_dir())
+    dirty = status_map(svn, root, scopes)
+    if (dirty and not request.allow_dirty_workspace) or any(item.status in {'C', '~', '!'} for item in dirty.values()):
+        raise RunnerError('DIRTY_WORKING_COPY', '目标工作区存在本地改动或冲突。', 409,
+                          [entry.model_dump() for entry in dirty.values()])
+    # 应用翻译前先更新输出目录，避免后续 S10 提交时因本地工作副本落后于 HEAD 报 out of date。
+    update_dirs = []
+    for target in sorted((path for path in output_targets if path.is_dir()), key=lambda p: len(p.parts)):
+        if not any(target == parent or target.is_relative_to(parent) for parent in update_dirs):
+            update_dirs.append(target)
+    for target in update_dirs:
+        svn.update(target)
+    post_update = status_map(svn, root, scopes)
+    if (post_update and not request.allow_dirty_workspace) or any(item.status in {'C', '~', '!'} for item in post_update.values()):
+        raise RunnerError('DIRTY_WORKING_COPY', '更新后的目标工作区存在改动或冲突。', 409,
+                          [entry.model_dump() for entry in post_update.values()])
+    defaults = settings.runner.defaults
+    build_target = request.build_target or project.build_target or defaults.build_target
+    unity_result = unity_batch.run_unity(
+        exe, unity_project, build_target, ctx.job_id,
+        'TRANSLATE_APPLY', {'types': list(request.translate_types)},
+        ctx.directory / 'translate', defaults.unity_timeout_seconds, ctx.log,
+    )
+    return {'translate_types': list(request.translate_types), 'unity': [unity_result]}
+
+
 def branch_module(project: Project, name: str) -> Path:
     module = project.module(name)
     return inside(project.branch_local_root, module.branch_relative_path or module.relative_path)

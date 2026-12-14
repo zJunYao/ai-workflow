@@ -9,6 +9,8 @@ Name = Annotated[str, Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')]
 Person = Annotated[str, Field(min_length=1, max_length=80, pattern=r'\S')]
 Decision = Literal['KEEP', 'DROP', 'PENDING', 'SKIP']
 Bucket = Literal['NEED_TRANSLATE', 'NO_TEXT_DROP', 'UNCERTAIN']
+TranslateType = Literal['Lua', 'Server', 'LayoutPrefabs', 'Prefabs', 'ManagerTool', 'Center']
+VALID_TRANSLATE_TYPES = frozenset({'Lua', 'Server', 'LayoutPrefabs', 'Prefabs', 'ManagerTool', 'Center'})
 
 
 class Model(BaseModel):
@@ -77,6 +79,16 @@ class BatchCreate(Model):
     workflow_type: Literal['ART_AND_TEXT', 'ART_ONLY', 'TEXT_ONLY'] = 'ART_ONLY'
     created_by: Person
     auto_package: bool = False
+    auto_translate: bool = False
+    auto_commit_text: bool = False
+    translate_types_json: list[TranslateType] = Field(default_factory=list, max_length=6)
+
+    @field_validator('translate_types_json')
+    @classmethod
+    def unique_translate_types(cls, value):
+        if len(set(value)) != len(value) or {'LayoutPrefabs', 'Prefabs'} <= set(value):
+            raise ValueError('翻译类型重复。')
+        return value
 
     @model_validator(mode='after')
     def versions(self):
@@ -136,7 +148,19 @@ def relative_file(value: str) -> str:
 
 
 RelativeFile = Annotated[str, Field(min_length=1, max_length=4096), AfterValidator(relative_file)]
-TranslateType = Literal['Lua', 'Server', 'LayoutPrefabs', 'Prefabs', 'ManagerTool', 'Center']
+
+
+class AITranslateRequest(Model):
+    auto_commit_text: bool | None = None
+    translate_types: list[TranslateType] | None = Field(default=None, max_length=6)
+    retranslate_mode: Literal['untranslated', 'all', 'verbose_only'] = 'untranslated'
+
+    @field_validator('translate_types')
+    @classmethod
+    def unique_ai_types(cls, value):
+        if value is not None and (len(set(value)) != len(value) or {'LayoutPrefabs', 'Prefabs'} <= set(value)):
+            raise ValueError('翻译类型重复。')
+        return value
 
 
 class ReturnReady(Model):

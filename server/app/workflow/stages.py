@@ -1,12 +1,14 @@
 import asyncio
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
 from ..ai.contact_sheet import GRID_CAPACITY, TILE_SIZE, build_contact_sheet
 from ..ai.image_triage import AUTO_REVIEWER, ImageTriageSkill, triage_values
-from ..db.models import Asset, ProjectRule, StageRun, VLMTriageCache, now
+from ..ai.text_translator import extract_untranslated_and_glossary, translate_incremental_texts, write_incremental_excel
+from ..ai.translation_qa import QAError, under
+from ..db.models import Asset, Project, ProjectRule, StageRun, VLMTriageCache, now
 from . import return_stages
 
 
@@ -95,7 +97,98 @@ async def run_workers(items, process, concurrency):
     await asyncio.gather(*(worker() for _ in range(min(concurrency, len(items)))))
 
 
+async def _translate_text_batch(engine, run, batch):
+    if 'text_translation' in run['output_payload']:
+        return run['output_payload']
+    workspace = engine.settings.qa_workspaces.get(batch['project_id'])
+    if not workspace:
+        raise QAError('启用 AI 自动翻译前，请先配置该项目的 qa_workspaces。')
+    with engine.db.read() as session:
+        project = session.get(Project, batch['project_id'])
+        target_lang = project.target_lang if project else 'th-TH'
+        s1 = session.scalar(
+            select(StageRun)
+            .where(StageRun.batch_id == batch['id'], StageRun.stage_key == 'S1', StageRun.status == 'SUCCEEDED')
+            .order_by(StageRun.attempt.desc())
+            .limit(1)
+        )
+        s1_excel = ((s1.output_payload.get('text') or {}).get('excel_path') if s1 else '') or ''
+
+    game_json = under(workspace.branch_root, f'{workspace.unity_path}/Translated/Scripts/game.json')
+    game_xlsx = under(workspace.branch_root, f'{workspace.unity_path}/Translated/Scripts/game.xlsx')
+    if s1_excel:
+        candidate = Path(s1_excel)
+        try:
+            resolved = candidate.resolve(strict=True)
+            allowed_roots = (workspace.branch_root.resolve(strict=True), workspace.art_root.resolve(strict=True))
+            if resolved.is_file() and any(resolved.is_relative_to(root) for root in allowed_roots):
+                game_xlsx = resolved
+        except OSError:
+            pass
+
+    def report(message):
+        engine.log(run['id'], message)
+
+    untranslated, glossary, source_files = await asyncio.to_thread(
+        extract_untranslated_and_glossary,
+        game_xlsx if game_xlsx.is_file() else None,
+        game_json if game_json.is_file() else None,
+    )
+    override_sources = run['input_payload'].get('override_sources')
+    if isinstance(override_sources, list) and override_sources:
+        untranslated = list(dict.fromkeys(str(item) for item in override_sources if isinstance(item, str) and item.strip()))
+        # 重翻时把待重翻词条自身从术语表中剔除，避免模型照抄上一版的冗长旧译文。
+        for src in untranslated:
+            glossary.pop(src, None)
+        mode_label = '仅重翻偏长条目' if run['input_payload'].get('retranslate_mode') == 'verbose_only' else '整批重翻'
+        report(f'重翻模式（{mode_label}）：待重翻文本 {len(untranslated)} 条，已加载项目术语库 {len(glossary)} 条（目标语言：{target_lang}）。')
+    else:
+        report(f'增量扫描完成：待翻译新增文本 {len(untranslated)} 条，已加载项目术语库 {len(glossary)} 条（目标语言：{target_lang}）。')
+
+    if not untranslated:
+        translation = {
+            'total': 0,
+            'translated': 0,
+            'failed': 0,
+            'retried_count': 0,
+            'compressed_count': 0,
+            'glossary_size': len(glossary),
+            'priority_counts': {'P0': 0, 'P1': 0, 'P2': 0},
+            'items': [],
+            'excel_rel_path': None,
+            'target_lang': target_lang,
+        }
+    else:
+        result = await translate_incremental_texts(
+            engine.llm,
+            untranslated,
+            target_lang,
+            glossary,
+            source_files=source_files,
+            progress=report,
+        )
+        excel_rel_path = None
+        if result['translated'] > 0:
+            excel_rel_path = f"{batch['batch_code']}/game.xlsx"
+            excel_target = under(workspace.art_root, excel_rel_path)
+            written = await asyncio.to_thread(write_incremental_excel, excel_target, result['items'])
+            report(f'已写入增量译文表 {excel_rel_path}（共 {written} 条通过质检的译文）。')
+        translation = {**result, 'excel_rel_path': excel_rel_path, 'target_lang': target_lang}
+
+    output = {
+        'classified': 0,
+        'categories': {},
+        'prefilled': {'KEEP': 0, 'DROP': 0},
+        'text_translation': translation,
+    }
+    with engine.db.write() as session:
+        session.get(StageRun, run['id']).output_payload = output
+    return output
+
+
 async def triage_assets(engine, run, batch):
+    if batch['workflow_type'] == 'TEXT_ONLY' and batch.get('auto_translate'):
+        return await _translate_text_batch(engine, run, batch)
     if 'classified' in run['output_payload']:
         # S2 已写完分类与预填，重启只需补做阶段流转。
         return run['output_payload']

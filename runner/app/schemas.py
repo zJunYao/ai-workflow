@@ -150,6 +150,12 @@ class MergeExcelRequest(ProjectRequest):
     excel_path: RelPath
 
 
+class TranslateApplyRequest(ProjectRequest):
+    translate_types: list[TranslateType] = Field(min_length=1)
+    build_target: BuildTarget | None = None
+    allow_dirty_workspace: bool = False
+
+
 class KeepItem(Model):
     rel_path: RelPath
     final_text: str = ''

@@ -154,9 +154,9 @@ class RunnerClient:
                     event[name] = event[name] + '\n' + value if name == 'data' and name in event else value
 
     async def run_job(self, operation, payload, *, key, job_id, on_job, cursor, log):
-        if operation not in {'export/images', 'translate/export', 'filter/package', 'translate/merge-excel',
-                             'import/apply-and-build', 'import/revert', 'svn/commit', 'svn/merge',
-                             'svn/resolve', 'svn/merge-abort', 'svn/merge-commit', 'svn/merge-reverse'}:
+        if operation not in {'export/images', 'translate/export', 'translate/apply', 'filter/package',
+                             'translate/merge-excel', 'import/apply-and-build', 'import/revert', 'svn/commit',
+                             'svn/merge', 'svn/resolve', 'svn/merge-abort', 'svn/merge-commit', 'svn/merge-reverse'}:
             raise ValueError('不支持的 Runner 操作。')
         async with asyncio.timeout(self.settings.timeout_seconds):
             if not job_id:

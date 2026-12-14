@@ -4,6 +4,7 @@ import os
 import re
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from pydantic import ValidationError
 
@@ -31,51 +32,124 @@ def preflight(project: Path, exe: str) -> None:
         raise RunnerError('UNITY_UNAVAILABLE', '找不到配置中的 Unity.exe。', 503)
 
 
-def check_translate_tool(project: Path, action: str) -> None:
-    source = inside(project, 'Assets/Editor/TranslateTool/TranslateTool.cs')
+TRANSLATE_TOOL = 'Assets/Editor/TranslateTool/TranslateTool.cs'
+_TORTOISE_METHOD = re.compile(
+    r'^[ \t]*(?:private\s+|public\s+|internal\s+)?static\s+void\s+TortoiseSvnCommit\s*'
+    r'\(\s*List\s*<\s*string\s*>\s*\w+\s*,\s*string\s+\w+\s*\)\s*\{',
+    re.MULTILINE,
+)
+_BATCH_GUARD = re.compile(
+    r'^[ \t]*(?:private\s+|public\s+|internal\s+)?static\s+void\s+TortoiseSvnCommit\s*'
+    r'\(\s*List\s*<\s*string\s*>\s*\w+\s*,\s*string\s+\w+\s*\)\s*\{\s*'
+    r'if\s*\(\s*Application\.isBatchMode\s*\)\s*(?:return\s*;|\{\s*return\s*;\s*\})',
+    re.MULTILINE,
+)
+
+
+def _strip_cs_comments_and_strings(code: str) -> str:
+    # 注释和字符串中的示例不能作为批处理保护；逐字符替换为空格，保留换行与原始偏移量。
+    return re.sub(
+        r'//[^\n]*|/\*[\s\S]*?\*/|@\$?"(?:""|[^"])*"|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+        lambda token: re.sub(r'[^\n]', ' ', token.group()), code,
+    )
+
+
+def _in_editor_scope(stripped_code: str, offset: int) -> bool:
+    directives = re.findall(r'^[^\S\n]*#[^\S\n]*(if|elif|else|endif|undef)\b([^\n]*)',
+                            stripped_code[:offset], re.MULTILINE)
+    editor_branches = []
+    for directive, condition in directives:
+        if directive == 'undef':
+            if condition.strip() == 'UNITY_EDITOR':
+                return False
+        elif directive == 'if':
+            editor_branches.append(condition.strip() == 'UNITY_EDITOR')
+        elif not editor_branches:
+            return False
+        elif directive == 'endif':
+            editor_branches.pop()
+        else:
+            editor_branches[-1] = False
+    return all(editor_branches)
+
+
+def _inspect_translate_tool(project: Path, action: str) -> tuple[Path | None, int | None]:
+    """检查 TranslateTool.cs 批处理保护状态。
+    返回 (None, None) 表示无需临时注入；返回 (path, insert_offset) 表示需在运行时临时注入并还原；
+    无法确认安全跳过交互式 SVN 弹窗时抛出 TRANSLATE_TOOL_BATCH_UNSUPPORTED。
+    """
+    source = inside(project, TRANSLATE_TOOL)
     if not source.is_file():
-        return
-    # 只匹配旧版文本导出和回导中的两个直接提交点，不推断其他 C# 调用是否合法。
-    code = source.read_text(encoding='utf-8-sig', errors='replace')
+        return None, None
+    # 使用原始字节解码（不做 \r\n -> \n 换行归一化），确保返回的字符偏移量与运行时注入完全一致。
+    code = source.read_bytes().decode('utf-8-sig', errors='replace')
     if action == 'TRANSLATE_EXPORT':
         legacy = r'^[ \t]*SaveTranslateVersions\(versions\);\s*TortoiseSvnCommit\('
     else:
         legacy = (r'^[ \t]*if \(IsAutoSvnCommit\(\)\)\s*\{\s*SvnCommitAllChanges\(commitPaths,[^\n]*\n'
                   r'\s*\}\s*else\s*\{\s*TortoiseSvnCommit\(commitPaths,')
     if not re.search(legacy, code, re.MULTILINE):
-        return
+        return None, None
 
-    # 注释和字符串中的示例不能作为批处理保护；保留换行以便识别预处理指令。
-    code = re.sub(
-        r'//[^\n]*|/\*[\s\S]*?\*/|@\$?"(?:""|[^"])*"|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
-        lambda token: re.sub(r'[^\n]', ' ', token.group()), code,
-    )
-    # 只接受唯一且确定在 Editor 中编译的提交方法，批处理判断须是第一条语句。
-    batch_guard = (r'^[ \t]*(?:private\s+)?static\s+void\s+TortoiseSvnCommit\s*'
-                   r'\(\s*List\s*<\s*string\s*>\s*\w+\s*,\s*string\s+\w+\s*\)\s*\{\s*'
-                   r'if\s*\(\s*Application\.isBatchMode\s*\)\s*(?:return\s*;|\{\s*return\s*;\s*\})')
-    guard = re.search(batch_guard, code, re.MULTILINE)
-    if guard and len(re.findall(r'\bvoid\s+TortoiseSvnCommit\s*\(', code)) == 1:
-        directives = re.findall(r'^[^\S\n]*#[^\S\n]*(if|elif|else|endif|undef)\b([^\n]*)',
-                                code[:guard.start()], re.MULTILINE)
-        editor_branches = []
-        for directive, condition in directives:
-            if directive == 'undef':
-                if condition.strip() == 'UNITY_EDITOR':
-                    break
-            elif directive == 'if':
-                editor_branches.append(condition.strip() == 'UNITY_EDITOR')
-            elif not editor_branches:
-                break
-            elif directive == 'endif':
-                editor_branches.pop()
-            else:
-                editor_branches[-1] = False
-        else:
-            if all(editor_branches):
-                return
+    stripped = _strip_cs_comments_and_strings(code)
+    if len(re.findall(r'\bvoid\s+TortoiseSvnCommit\s*\(', stripped)) == 1:
+        guard = _BATCH_GUARD.search(stripped)
+        if guard and _in_editor_scope(stripped, guard.start()):
+            return None, None
+        method = _TORTOISE_METHOD.search(stripped)
+        if method and _in_editor_scope(stripped, method.start()):
+            return source, method.end()
     raise RunnerError('TRANSLATE_TOOL_BATCH_UNSUPPORTED',
                       '当前 TranslateTool 的文本批处理无法确认会跳过交互式 SVN 提交。请检查分支工具的批处理保护。', 409)
+
+
+def check_translate_tool(project: Path, action: str) -> None:
+    _inspect_translate_tool(project, action)
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    with NamedTemporaryFile(dir=path.parent, suffix='.uet-tmp', delete=False) as handle:
+        temp = Path(handle.name)
+        handle.write(data)
+    try:
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+@contextmanager
+def guarded_translate_tool(project: Path, action: str, log: Log = logger.warning):
+    if action not in ('TRANSLATE_EXPORT', 'TRANSLATE_APPLY'):
+        yield
+        return
+    source, insert_offset = _inspect_translate_tool(project, action)
+    if source is None or insert_offset is None:
+        yield
+        return
+    original_bytes = source.read_bytes()
+    has_bom = original_bytes.startswith(b'\xef\xbb\xbf')
+    code = original_bytes.decode('utf-8-sig')
+    eol = '\r\n' if '\r\n' in code else '\n'
+    patched = code[:insert_offset] + f'{eol}        if (Application.isBatchMode) {{ return; }}' + code[insert_offset:]
+    patched_bytes = patched.encode('utf-8-sig' if has_bom else 'utf-8')
+    completed = False
+    try:
+        _write_bytes_atomic(source, patched_bytes)
+        log('[UNITY] 已为 TranslateTool.cs 临时注入 batchmode 保护，执行完毕后将自动还原。')
+        yield
+        completed = True
+    finally:
+        try:
+            _write_bytes_atomic(source, original_bytes)
+            log('[UNITY] 已还原 TranslateTool.cs 原始内容。')
+        except OSError as exc:
+            message = f'TranslateTool.cs 自动还原失败，请手动执行 svn revert：{exc}'
+            try:
+                log(f'[UNITY] {message}')
+            except Exception:
+                logger.warning('%s', message)
+            if completed:
+                raise RunnerError('TRANSLATE_TOOL_RESTORE_FAILED', message, 500) from exc
 
 
 @contextmanager
@@ -157,7 +231,7 @@ def run_unity(exe: str, project: Path, target: str, job_id: str, action: str, pa
     write_json(job_input, {'job_id': job_id, 'action': action, 'params': params})
     # 显式构造 Windows 子进程环境，避免 Unity Bee 继承 Path/PATH 等大小写重复键。
     env = {name.upper(): value for name, value in os.environ.items()} if os.name == 'nt' else None
-    with injected_headless_entry(project, log):
+    with injected_headless_entry(project, log), guarded_translate_tool(project, action, log):
         code, _, _ = run_process(exe, ['-batchmode', '-nographics', '-quit', '-buildTarget', target,
                                        '-projectPath', str(project), '-executeMethod', 'UET.Headless.UETHeadlessEntry.Run',
                                        '-uetJob', str(job_input), '-uetResult', str(job_output), '-logFile', str(unity_log)],

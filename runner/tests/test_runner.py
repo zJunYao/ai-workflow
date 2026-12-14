@@ -418,11 +418,15 @@ def test_legacy_translation_stops_before_unity_or_svn(tmp_path, monkeypatch, act
         source.write_text(code, encoding='utf-8')
         unity_batch.check_translate_tool(project.unity_project, action)
 
-    for inactive in (f'/*{guarded_method}*/\n', f'\n#if false\n{guarded_method}#endif\n'):
-        source.write_text(legacy_code + method + svn_update + inactive, encoding='utf-8')
-        with pytest.raises(RunnerError) as error:
-            unity_batch.check_translate_tool(project.unity_project, action)
-        assert error.value.info.code == 'TRANSLATE_TOOL_BATCH_UNSUPPORTED'
+    # 注释里的假保护不会被误判为已保护，而是进入运行时临时注入路径；重复定义则直接拦截。
+    source.write_text(legacy_code + method + svn_update + f'/*{guarded_method}*/\n', encoding='utf-8')
+    patch_path, patch_offset = unity_batch._inspect_translate_tool(project.unity_project, action)
+    assert patch_path == source and patch_offset is not None
+
+    source.write_text(legacy_code + method + svn_update + f'\n#if false\n{guarded_method}#endif\n', encoding='utf-8')
+    with pytest.raises(RunnerError) as error:
+        unity_batch.check_translate_tool(project.unity_project, action)
+    assert error.value.info.code == 'TRANSLATE_TOOL_BATCH_UNSUPPORTED'
 
     # 即使只有一个声明，也不能采纳未启用或无法确认的条件分支中的保护。
     for inactive in (
@@ -513,3 +517,85 @@ def test_unity_deduplicates_windows_child_environment(tmp_path, monkeypatch):
     assert result['success']
     assert entry.read_bytes() == b'original script'
     assert meta.read_bytes() == b'original meta'
+
+
+def test_translate_apply_endpoint_runs_unity_without_image_modules(tmp_path, monkeypatch):
+    settings = configuration(tmp_path)
+    project = settings.projects['test']
+    source = project.unity_project / 'Assets/Editor/TranslateTool/TranslateTool.cs'
+    source.parent.mkdir(parents=True)
+    source.write_text('if (!Application.isBatchMode) TortoiseSvnCommit(paths, comment);', encoding='utf-8')
+    project.scripts.mkdir(parents=True)
+    write_json(project.scripts / 'config.json', {'TranslatePatterns': {
+        'Lua': {'Source': str(project.branch_local_root), 'Output': str(project.scripts)},
+        'Server': {'Source': str(project.branch_local_root), 'Output': str(project.scripts)},
+    }})
+    calls = []
+
+    def fake_unity(exe, unity_project, target, job_id, action, params, work_dir, timeout, log):
+        calls.append((action, params))
+        return {'job_id': job_id, 'success': True, 'duration_ms': 5, 'artifacts': [], 'warnings': [], 'error': None}
+
+    monkeypatch.setattr(unity_batch, 'run_unity', fake_unity)
+    monkeypatch.setattr('runner.app.workflows.status_map', lambda *args, **kwargs: {})
+    updated = []
+    monkeypatch.setattr('runner.app.adapters.svn_cli.SvnCli.update', lambda self, path: updated.append(path))
+    with TestClient(create_app(settings), headers=AUTH) as client:
+        result = job(client, client.post('/api/v1/translate/apply', json={
+            'project_id': 'test', 'translate_types': ['Lua', 'Server'], 'allow_dirty_workspace': True,
+        }))
+    assert result['result']['translate_types'] == ['Lua', 'Server']
+    assert calls == [('TRANSLATE_APPLY', {'types': ['Lua', 'Server']})]
+    assert updated == [project.scripts]
+
+
+@pytest.mark.parametrize('fail_unity', [False, True])
+def test_guarded_translate_tool_temporarily_patches_and_restores_exact_bytes(tmp_path, monkeypatch, fail_unity):
+    project = tmp_path / 'unity'
+    (project / 'Assets').mkdir(parents=True)
+    source = project / unity_batch.TRANSLATE_TOOL
+    source.parent.mkdir(parents=True)
+    original_text = (
+        'using UnityEngine;\r\n'
+        + ('// padding line for CRLF offset check\r\n' * 40)
+        + 'public class TranslateTool {\r\n'
+        '    public static void ExportGameStrings() {\r\n'
+        '        SaveTranslateVersions(versions);\r\n'
+        '        TortoiseSvnCommit(paths, "导出");\r\n'
+        '    }\r\n'
+        '    static void TortoiseSvnCommit(List<string> paths, string comment)\r\n'
+        '    {\r\n'
+        '        SvnUpdate(paths[0]);\r\n'
+        '    }\r\n'
+        '}\r\n'
+    )
+    original_bytes = b'\xef\xbb\xbf' + original_text.encode('utf-8')
+    source.write_bytes(original_bytes)
+    seen_during_run = []
+
+    def fake_run(exe, args, timeout, log, **kwargs):
+        seen_during_run.append(source.read_bytes().decode('utf-8-sig'))
+        if fail_unity:
+            raise RunnerError('UNITY_TIMEOUT', '模拟超时', 504)
+        output = Path(args[args.index('-uetResult') + 1])
+        write_json(output, {'job_id': 'b' * 32, 'success': True, 'duration_ms': 1,
+                            'artifacts': [], 'warnings': [], 'error': None})
+        return 0, '', ''
+
+    monkeypatch.setattr(unity_batch, 'run_process', fake_run)
+    logs = []
+    if fail_unity:
+        with pytest.raises(RunnerError) as exc:
+            unity_batch.run_unity(sys.executable, project, 'Win64', 'b' * 32,
+                                  'TRANSLATE_EXPORT', {}, tmp_path / 'job', 30, logs.append)
+        assert exc.value.info.code == 'UNITY_TIMEOUT'
+    else:
+        res = unity_batch.run_unity(sys.executable, project, 'Win64', 'b' * 32,
+                                    'TRANSLATE_EXPORT', {}, tmp_path / 'job', 30, logs.append)
+        assert res['success']
+
+    assert len(seen_during_run) == 1
+    assert '{\r\n        if (Application.isBatchMode) { return; }\r\n        SvnUpdate(paths[0]);' in seen_during_run[0]
+    assert source.read_bytes() == original_bytes
+    assert any('临时注入 batchmode 保护' in line for line in logs)
+    assert any('已还原 TranslateTool.cs' in line for line in logs)

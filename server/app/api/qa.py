@@ -4,9 +4,10 @@ from pathlib import PurePosixPath
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
 
+from ..ai.text_translator import _needs_compression
 from ..ai.translation_qa import QAError
-from ..db.models import Batch, QAIssue, StageRun, now
-from ..schemas import BuildOptions, ExternalDelivery, QADecision, ReturnReady, WaiveIssue
+from ..db.models import Batch, Project, QAIssue, StageRun, now
+from ..schemas import AITranslateRequest, BuildOptions, ExternalDelivery, QADecision, ReturnReady, WaiveIssue
 from ..workflow.engine import add_stage, latest
 from ..workflow.return_stages import returned_assets
 from .batches import active_card, get_batch
@@ -88,6 +89,77 @@ def qa_detail(batch_id: str, request: Request):
                 'issue_list': reject_list(batch, issues, pending)}
 
 
+@router.post('/ai-translate', status_code=202)
+async def ai_translate(batch_id: str, body: AITranslateRequest, request: Request):
+    workflow = request.app.state.workflow
+    with workflow.db.write() as session:
+        batch = get_batch(session, batch_id)
+        if batch.workflow_type != 'TEXT_ONLY':
+            conflict('仅纯文本翻译批次支持一键 AI 增量翻译。')
+        if batch.status == 'RUNNING':
+            conflict('当前批次正在执行中，请等待本阶段完成后再操作。')
+        mode = body.retranslate_mode
+        override_sources: list[str] | None = None
+        if mode == 'untranslated':
+            if (batch.current_stage, batch.status) not in {
+                ('S5', 'WAITING_EXTERNAL'), ('S3', 'WAITING_APPROVAL'), ('S2', 'FAILED'),
+                ('S6', 'FAILED'), ('S7', 'WAITING_APPROVAL'),
+            }:
+                conflict('当前批次不在可触发 AI 翻译的阶段（需处于等待回传、待审批或翻译/质检失败阶段）。')
+            s1 = latest(session, batch_id, 'S1')
+            if not s1 or s1.status != 'SUCCEEDED':
+                conflict('请先完成 S1 增量导出后再执行 AI 翻译。')
+        else:
+            s2_runs = list(session.scalars(
+                select(StageRun)
+                .where(StageRun.batch_id == batch_id, StageRun.stage_key == 'S2')
+                .order_by(StageRun.attempt.desc())
+            ))
+            prev_tr = next(
+                (tr for run_row in s2_runs
+                 if (tr := (run_row.output_payload or {}).get('text_translation')) and tr.get('items')),
+                {},
+            )
+            prev_items = prev_tr.get('items') or []
+            if not prev_items:
+                conflict('当前批次没有可重翻的历史 AI 翻译记录。')
+            project = session.get(Project, batch.project_id)
+            target_lang = prev_tr.get('target_lang') or (project.target_lang if project else 'th-TH')
+            if mode == 'all':
+                override_sources = list(dict.fromkeys(
+                    item['source'] for item in prev_items if isinstance(item, dict) and item.get('source')
+                ))
+            else:
+                override_sources = list(dict.fromkeys(
+                    item['source'] for item in prev_items
+                    if isinstance(item, dict) and item.get('source') and (
+                        item.get('status') != 'OK'
+                        or _needs_compression(item['source'], item.get('translation') or '', target_lang)[0]
+                    )
+                ))
+            if not override_sources:
+                conflict('本批次译文均已符合精简宽度标准，无需重翻偏长条目。')
+
+        card = active_card(session, batch)
+        if card:
+            card.status = 'EXPIRED'
+            old_review = session.get(StageRun, card.stage_run_id)
+            old_review.status, old_review.finished_at = 'SKIPPED', now()
+        batch.auto_translate = True
+        if body.auto_commit_text is not None:
+            batch.auto_commit_text = body.auto_commit_text
+        if body.translate_types is not None:
+            batch.translate_types_json = list(body.translate_types)
+        payload = {'retranslate_mode': mode}
+        if override_sources is not None:
+            payload['override_sources'] = override_sources
+        row = add_stage(session, batch, 'S2', 'PENDING', payload)
+        batch.status = 'RUNNING'
+        run_id = row.id
+    workflow.schedule(batch_id)
+    return {'stage_run_id': run_id, 'retranslate_mode': mode, 'count': len(override_sources) if override_sources is not None else None}
+
+
 @router.post('/return-ready', status_code=202)
 async def return_ready(batch_id: str, body: ReturnReady, request: Request):
     workflow = request.app.state.workflow
@@ -147,20 +219,19 @@ def import_plan(workflow, session, batch, source, body):
     options = source.input_payload['return']
     build = body.build or BuildOptions()
     modules = source.output_payload['modules']
-    if not modules and build.translate_types:
-        conflict('M1 回导接口至少需要一个图片模块；纯文本批次只合并 Excel。')
     if build.translate_types and not workspace.status_paths:
         conflict('启用 Unity 文本应用前，请在 qa_workspaces.status_paths 配置翻译输出目录。')
     try:
         assets = returned_assets(session, batch.id, source.input_payload['package_id'])
     except QAError as exc:
         conflict(str(exc))
-    scope = [workspace.unity_path, *workspace.status_paths]
+    scope = [f'{workspace.unity_path}/Translated/Scripts' if not modules else workspace.unity_path, *workspace.status_paths]
     if set(modules) - workspace.module_paths.keys():
         conflict('请在 qa_workspaces.module_paths 配置本次回导模块对应的 Runner 分支路径。')
     scope.extend(workspace.module_paths[module] for module in modules)
     return {'qa_id': source.id, 'return': options, 'build': build.model_dump(), 'modules': modules,
             'status_paths': list(dict.fromkeys(scope)), 'game_json': f'{workspace.unity_path}/Translated/Scripts/game.json',
+            'allow_exported_game_json': batch.workflow_type == 'TEXT_ONLY' and bool(build.allow_dirty_workspace),
             'text_checksums': source.output_payload['text_checksums'],
             'image_checksums': source.output_payload.get('image_checksums', {}),
             'expected': [dict(module=row['module_name'], rel_path=row['rel_path'], width=row['width'],

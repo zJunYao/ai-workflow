@@ -43,6 +43,9 @@ class Batch(Base):
     version_ranges_json: Mapped[dict] = mapped_column(JSON)
     workflow_type: Mapped[str]
     auto_package: Mapped[bool] = mapped_column(default=False, server_default=false())
+    auto_translate: Mapped[bool] = mapped_column(default=False, server_default=false())
+    auto_commit_text: Mapped[bool] = mapped_column(default=False, server_default=false())
+    translate_types_json: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str]
     current_stage: Mapped[str]
     created_by: Mapped[str]

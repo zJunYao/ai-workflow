@@ -3,9 +3,9 @@ import { Run, Stage, Workflow } from '../api/client';
 
 export const stageNames = ['计划确认', '增量导出', 'AI 初筛', '策划审图', '筛图打包', '等待回传', '回传质检', '质检审批', '回导构建', '提交确认', '已交付'];
 
-const TEXT_STAGES: Stage[] = ['S1', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10'];
+const TEXT_STAGES: Stage[] = ['S1', 'S2', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10'];
 const TEXT_LABELS: Partial<Record<Stage, string>> = {
-  S1: '导出文本', S5: '等待回传', S6: '红线质检', S7: '质检审批', S8: '写回构建', S9: '提交确认', S10: '已交付',
+  S1: '导出文本', S2: 'AI 翻译', S5: '等待回传', S6: '红线质检', S7: '质检审批', S8: '写回构建', S9: '提交确认', S10: '已交付',
 };
 
 export const stageLabel = (stage: Stage, workflow?: Workflow) =>
